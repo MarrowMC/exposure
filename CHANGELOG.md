@@ -2,12 +2,10 @@
 
 All notable changes to this unofficial Marrow port of Exposure are documented here.
 
-## Unreleased
-
-Pending `v0.0.1` tag after Marrow host fix `GAP-EXP-09` (`Mc264HeldCanvas.onAnvilSlotChanged` `EditBox.displayPos` reset when taking `> ~68`-char renamed items).
+## 2026-12-26 v0.0.1
 
 ### Highlights
-- Complete standalone Marrow port of `mortuusars/Exposure` `v1.9.21` (`6b757575c097165fd7526185c86c8b4ba71b6391`) for Minecraft `26.4.1` (Marrow SDK `^0.3.8`, Blood `0.0.22`), with the full live capture, develop, print, display, album, lectern, and PNG export loop.
+- Complete standalone Marrow port of `mortuusars/Exposure` `v1.9.21` (`6b757575c097165fd7526185c86c8b4ba71b6391`) for Minecraft `26.4.1` (Marrow SDK `^0.3.9`, Blood `0.0.22`), with the full live capture, develop, print, display, album, lectern, and PNG export loop.
 
 ### Photography, Camera & Rendering
 #### Improvements
