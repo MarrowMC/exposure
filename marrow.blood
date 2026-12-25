@@ -5,7 +5,7 @@ Mod {
     name: "Exposure (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.8"
+    sdk: "^0.3.9"
     mc: ["26.4.1"]
     license: "MIT"
     description: "Film photography mod focused on process and aesthetics: cameras, attachments, film rolls, developing, lightroom printing, chromatic sheets, photo albums, frames, and camera stands. Unofficial Marrow port of mortuusars/Exposure (v1.9.21)."

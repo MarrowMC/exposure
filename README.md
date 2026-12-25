@@ -8,7 +8,7 @@ This project is **not** made by, endorsed by, or affiliated with mortuusars or u
 
 ## Status
 
-All Exposure gameplay systems (`GAP-EXP-00` through `GAP-EXP-08`) are implemented and verified live on standalone Minecraft `26.4.1` (`sdk: "^0.3.8"`). The `v0.0.1` release tag is held briefly pending one 3-line zero-ABI Marrow host fix (`GAP-EXP-09` in `Mc264HeldCanvas.onAnvilSlotChanged`, which throws `StringIndexOutOfBoundsException` when taking a `> ~68`-character renamed item out of a vanilla anvil while the text box is scrolled past index 50).
+Released as **`v0.0.1`** (pre-release) for standalone Minecraft `26.4.1` (`sdk: "^0.3.9"`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `MarrowMC/marrow#858`). All Exposure gameplay systems are implemented and verified live with 100% standalone parity (excluding intentionally omitted external URL fetching and third-party loader integrations).
 
 See [`PARITY.md`](PARITY.md) for the full item-by-item parity matrix.
 
@@ -28,12 +28,12 @@ See [`PARITY.md`](PARITY.md) for the full item-by-item parity matrix.
 
 ## Verification (Minecraft `26.4.1`)
 - `marrow check . --strict-wiring`: passed (`0` violations, 1 package, 12 edges).
-- `marrow test .`: `18/18` passed on `snap-40b25370` (includes `SimHost` live capture, export sandbox, respawn potion-tint re-sync, plain-entity combat damage, detached stand look, lectern album, 2,000-op slot-click conservation, RLE fuzz, and chunked-net anti-exploit).
-- `marrow fuzz` (on `snap-22ea7d81`, `marrow 0.3.9`): `0` traps, `0` violations across `40,000` total steps (`0x6D6172726F77` at `--fault-rate 0.05` and `0x4558504F` at `--fault-rate 0.25`, `200 x 100` each, `2/2` blocks fuzzed).
-- `tests/e2e/01_full_loop_720p.json`: `851/851` passed with `relaunch=true` on `snap-40b25370` in a scratch probe pressing `Home` before taking the 113-char anvil output (verifying all 113 chars on the server, 10 exported PNGs, survival break zero-dupe, pick-block, and full relaunch persistence; the committed scenario omits `Home` and reproduces `GAP-EXP-09` until the host fix lands).
-- `tests/e2e/02_ultrawide_3440x1440.json`: `221/221` passed at `3440x1440` (`guiScale: 3`), including palette JSON/PNG export, traversal refusal, and `Camera Stand` boat riding.
-- `tests/e2e/03_audio_sfx.json`: `61/61` passed (silent OpenAL wave capture, `17.37 s`, mean `-41.2 dB`, max `-7.8 dB`).
-- `marrow check exposure-0.0.1.marrow --sandbox --allow-input-write`: reports only the policy denial on `.Files` (`cli/sandbox.blood:1287` currently denies `.Files` unconditionally with no `--allow-files` flag); zero code or archive violations.
+- `marrow test .`: `18/18` passed on `snap-e2623128` (includes `SimHost` live capture, export sandbox, respawn potion-tint re-sync, plain-entity combat damage, detached stand look, lectern album, 2,000-op slot-click conservation, RLE fuzz, and chunked-net anti-exploit).
+- `marrow fuzz` (`snap-e2623128`, `marrow 0.3.9`): `0` traps, `0` violations on seed `0x6D6172726F77` (`--fault-rate 0.05`, `200 x 100 = 20,000` steps, `2/2` blocks fuzzed); also passed seed `0x4558504F` (`--fault-rate 0.25`, `20,000` steps) on `snap-22ea7d81`.
+- `tests/e2e/01_full_loop_720p.json`: `853/853` passed unmodified with `relaunch=true` on `snap-e2623128` (direct 113-char anvil rename take with no workaround, 12 exported files, traversal refusal, survival break zero-dupe, pick-block, `Camera Stand` boat riding, `options.txt` `gamma:0.5` untouched, and full relaunch persistence; one earlier attempt exited `139` before world load on relaunch and passed cleanly on rerun).
+- `tests/e2e/02_ultrawide_3440x1440.json`: `221/221` passed at `3440x1440` (`guiScale: 3`, `snap-40b25370`), including palette JSON/PNG export, traversal refusal, and `Camera Stand` boat riding.
+- `tests/e2e/03_audio_sfx.json`: `61/61` passed (silent OpenAL wave capture, `17.37 s`, mean `-41.2 dB`, max `-7.8 dB`, `snap-40b25370`).
+- `marrow check exposure-0.0.1.marrow --sandbox --allow-files --allow-input-write`: passed (`0` violations on `snap-e2623128`, `MarrowMC/marrow#861`).
 
 ## Build & Test
 

@@ -1,14 +1,13 @@
 # Exposure Parity Matrix
 
 - **Upstream:** [`mortuusars/Exposure`](https://github.com/mortuusars/Exposure) `v1.9.21` (commit `6b757575c097165fd7526185c86c8b4ba71b6391`, MIT)
-- **Target:** Standalone Marrow (`sdk: "^0.3.8"`, `blood 0.0.22`), unmodified vanilla Minecraft `26.4.1`
-- **Verified snapshot:** `snap-40b25370` (`marrow 0.3.8`/`v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`); `marrow fuzz` also verified on `snap-22ea7d81` (`marrow 0.3.9`, `0xCFFF218DBBE7C501`)
-- **Mod-side implementation:** **100% complete** (all 9 prior core gaps `GAP-EXP-00..08` are wired and verified live)
-- **Release status:** **`BLOCKED_ON_CORE`** (untagged; held solely on `GAP-EXP-09`, a 3-line zero-ABI host fix in `Mc264HeldCanvas.onAnvilSlotChanged` for taking `> ~68`-char anvil-renamed items without crashing `EditBox.updateTextPosition`)
+- **Target:** Standalone Marrow (`sdk: "^0.3.9"`, `blood 0.0.22`), unmodified vanilla Minecraft `26.4.1`
+- **Verified snapshot:** `snap-e2623128` (`marrow 0.3.9`, `SDK_SCHEMA_HASH = 0xEBFE82A142B3FF4C`, includes `MarrowMC/marrow#858` and `#861`)
+- **Implementation:** **100% complete** (all core gaps `GAP-EXP-00..09` resolved and verified live; `0` blocked, `0` remaining)
+- **Release status:** **`SHIPPED`** (`v0.0.1`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `#858` anvil rename fix)
 
 Status tags:
 - `done` - Implemented in Blood/assets and verified live on Minecraft `26.4.1`.
-- `blocked:GAP-EXP-09` - Mod-side `MIT2` `max_anvil_name_len = 150` is wired and server-side 113-char rename is verified; waiting on the 3-line host `EditBox.moveCursorToStart(false)` fix in `Mc264HeldCanvas.java:579`.
 - `n/a-security` - Intentionally omitted for security (no arbitrary external URL fetching, no remote telemetry/queries, no path traversal).
 - `n/a-compat` - Third-party loader/mod integration outside standalone Marrow (Forge/NeoForge/Fabric/Create/JEI/EMI/KubeJS/Bugger).
 
@@ -32,14 +31,14 @@ Status tags:
 | `exposure:high_sensitivity_color_film` | yes | `done` | `MITD` bar + temporary `Gpu.set_lightmap_brightness` boost (leaves `options.txt` `gamma` untouched). |
 | `exposure:developed_black_and_white_film` | yes | `done` | Lightroom B&W and chromatic printing with live 2D preview. |
 | `exposure:developed_color_film` | yes | `done` | Lightroom color printing with live 2D preview. |
-| `exposure:photograph` | yes | `done` | Live 2D `Ui.draw_gpu_tex`, hover tooltip `TOOLTIP_CMD_BLIT_GPU_TEX`, 1-hand/2-hand held map canvas (`Gpu.set_held_canvas`), 3D frames, vanilla `ItemFrame`/`GlowItemFrame` (`Gpu.set_item_frame_canvas`), and `MIT2` `max_anvil_name_len = 150` (see `GAP-EXP-09` for anvil take). |
+| `exposure:photograph` | yes | `done` | Live 2D `Ui.draw_gpu_tex`, hover tooltip `TOOLTIP_CMD_BLIT_GPU_TEX`, 1-hand/2-hand held map canvas (`Gpu.set_held_canvas`), 3D frames, vanilla `ItemFrame`/`GlowItemFrame` (`Gpu.set_item_frame_canvas`), and `MIT2` `max_anvil_name_len = 150` (verified live at 113 chars). |
 | `exposure:aged_photograph` | yes | `done` | Crafted via `photograph_aging` (`marrow:custom_crafting`), aged paper border/overlay, 2D/tooltip/held/frame rendering, `max_anvil_name_len = 150`. |
 | `exposure:stacked_photographs` | yes | `done` | Configurable stack cap (default `16`), stack/unstack/view, 2-hand/1-hand held canvas with up to 3 peeking backing cards, tooltip thumbnail of top photo. |
 | `exposure:chromatic_sheet` | no | `done` | Hidden intermediate for 3-channel (R/G/B) chromatic Lightroom printing; right-click combines into a true-color trichrome `exposure:photograph`. |
 | `exposure:album` | yes | `done` | Editable 2-page spread, live dynamic photos + notes, signing, `MITX_FLAG_NO_REEQUIP_ANIM`, `MITX_FLAG_LECTERN_BOOK` + `marrow:page_count` (2-page spreads) on vanilla `Lectern`. |
 | `exposure:signed_album` | no | `done` | Read-only signed album, dynamic glint (`BAR_FLAG_FOIL_WHEN_POSITIVE`), `MITX_FLAG_LECTERN_BOOK` + `marrow:page_count`, comparator output, page turn, `Take Book`, save/reload persistence. |
-| `exposure:interplanar_projector` | yes | `blocked:GAP-EXP-09` (URL `n/a-security`) | Sandboxed local PNGs under `config/exposure/` via `Files.read` (rejects URLs and traversal). `MIT2` `max_anvil_name_len = 150` wired; taking `> ~68`-char anvil output waits on host `GAP-EXP-09`. |
-| `exposure:broken_interplanar_projector` | no | `blocked:GAP-EXP-09` | BSOD filter/overlay + `broken_interplanar_projector_fixing` recipe. `MIT2` `max_anvil_name_len = 150` wired; waits on host `GAP-EXP-09`. |
+| `exposure:interplanar_projector` | yes | `done` (URL `n/a-security`) | Sandboxed local PNGs under `config/exposure/` via `Files.read` (rejects URLs and traversal). `MIT2` `max_anvil_name_len = 150` (resolved by `MarrowMC/marrow#858`). |
+| `exposure:broken_interplanar_projector` | no | `done` | BSOD filter/overlay + `broken_interplanar_projector_fixing` recipe. `MIT2` `max_anvil_name_len = 150` (resolved by `MarrowMC/marrow#858`). |
 | `exposure:photograph_frame` | yes | `done` | Places 1x1 / 2x2 / 3x3 wooden frame (6 facings, 4-way rotation, glowing). |
 | `exposure:glass_photograph_frame` | yes | `done` | Places 1x1 / 2x2 / 3x3 borderless-when-filled glass frame (6 facings, 4-way rotation, glowing). |
 | `exposure:camera_stand` | yes | `done` | Places 3D tripod stand; mounts/removes 3D `exposure:camera` (with visible attachments); detached viewfinder, look capture, redstone trigger, gravity, boat riding. |
@@ -71,7 +70,7 @@ Status tags:
 | First-person held photograph & vanilla `ItemFrame`/`GlowItemFrame` | `done` | `Gpu.set_held_canvas` (2-hand, 1-hand dual, `stack_count` `1..=3` peeking cards, paper frame) and `Gpu.set_item_frame_canvas` (config-gated `photograph_renders_in_item_frame`, default `false` matching upstream, toggleable in `Exposure Settings`, fullbright on `GlowItemFrame`, re-bound on world swap/relaunch). |
 | Capture-time lightmap brightness boost | `done` | `Gpu.set_lightmap_brightness` for slow shutter, high-sensitivity film, and flash; auto-cleared, `options.txt` `gamma` stays untouched (`0.5`). |
 | Distinct `mundane`/`awkward`/`thick` potion colors | `done` | `Ui.set_potion_color_override` (`0xFF424D8F` / `0xFF653594` / `0xFF3E7782`), bound once in-world and re-applied on world swap/respawn/config change. |
-| Extended anvil rename limit (`150` chars) | `blocked:GAP-EXP-09` | `MIT2` `max_anvil_name_len = 150` registered on `interplanar_projector`, `broken_interplanar_projector`, `photograph`, and `aged_photograph` (additive for photograph captions). Typing and server-side 113-char rename work; taking output when `EditBox.displayPos > 50` crashes in `Mc264HeldCanvas.java:579`. |
+| Extended anvil rename limit (`150` chars) | `done` | `MIT2` `max_anvil_name_len = 150` registered on `interplanar_projector`, `broken_interplanar_projector`, `photograph`, and `aged_photograph` (additive for photograph captions). Verified live at 113 chars including direct result-slot take on `snap-e2623128` (`MarrowMC/marrow#858`, no workaround). |
 | Local PNG projection (`InterplanarProjector`, `/exposure load`) | `done` | Sandboxed to `<gameDir>/config/exposure/` via `Files.read` (`1 MiB` max). |
 | Disk export (`export_viewed_photographs`, `/exposure export`, `/exposure palette export`) | `done` | Sandboxed `Files.write_export` under `<gameDir>/exports/exposure/` (throttled `<= 10/s`, PNG magic check, traversal/reserved-name refusal) + `KNOWN_FOLDER_MOD_EXPORTS` `Exports` button in `Exposure Settings`. |
 | External URL capture (`UrlCaptureTask`) | `n/a-security` | Intentionally omitted (no arbitrary outbound HTTP fetching). |
