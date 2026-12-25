@@ -66,7 +66,7 @@ pub struct ExposureConfig {
     pub stacked_photographs_size: u32
     /// Allow right-clicking a film roll to open `ItemRenameScreen` (default `true`).
     pub film_roll_easy_renaming: bool
-    /// Increase Interplanar Projector anvil rename limit to 150 (default `true`; gated on `GAP-EXP-08`).
+    /// Increase Interplanar Projector anvil rename limit to 150 (default `true`).
     pub increase_projector_name_limit: bool
     /// Expire timed-out expected exposure uploads (default `true`).
     pub cleanup_timed_out_uploads: bool
@@ -74,7 +74,7 @@ pub struct ExposureConfig {
     // --- Common ---
     /// Render enchantment glint on `exposure:signed_album` (default `true`).
     pub signed_album_glint: bool
-    /// Distinct tint colors for mundane/awkward/thick potions (default `true`; gated on `GAP-EXP-08`).
+    /// Distinct tint colors for mundane/awkward/thick potions (default `true`).
     pub different_developing_potion_colors: bool
     /// Inject Exposure photographs and chromatic film into 5 vanilla chest loot tables (default `true`).
     pub loot_chests: bool
@@ -128,7 +128,7 @@ pub struct ExposureConfig {
     // --- Client: render ---
     /// Snap photograph frame pixels (default `false`).
     pub pixel_perfect_photo_frame: bool
-    /// Render photographs like maps inside vanilla item frames (default `false`; gated on `GAP-EXP-06`).
+    /// Render photographs like maps inside vanilla item frames (default `false`).
     pub photograph_renders_in_item_frame: bool
     /// Pixelate projected photographs authored by other players (default `false`).
     pub censor_projected_by_others: bool
@@ -140,7 +140,7 @@ pub struct ExposureConfig {
     pub photo_frame_image_offset: f32
 
     // --- Client: export ---
-    /// Auto-export own viewed photographs as PNG (default `true`; gated on `GAP-EXP-04`).
+    /// Auto-export own viewed photographs as PNG (default `true`).
     pub export_viewed_photographs: bool
     /// Organize exported PNGs in per-world folders (default `true`).
     pub export_organize_by_world: bool

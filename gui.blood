@@ -36,6 +36,8 @@ priv const COL_SPINE: u32 = 0x8F76_52FFu32
 priv const COL_LOCK_VEIL: u32 = 0x261B_0666u32
 priv const COL_LOCK_RIM: u32 = 0xD9A4_3BFFu32
 priv const COL_BSOD_BG: u32 = 0x006C_C1E0u32
+/// Fraction of `min(vp_w, vp_h)` covered by the clear inner viewfinder aperture (matches `0.78 * 224/256`).
+pub const VIEWFINDER_APERTURE_FRAC: f32 = 0.6825f32
 
 /// Session-only client viewfinder snapshot (never persisted).
 @derive(Eq)
@@ -64,6 +66,14 @@ pub struct ClientViewfinder {
     pub shutter_anim_ticks: u32
     /// Remaining self-timer ticks (`0` = inactive).
     pub timer_rem_ticks: u32
+    /// Loaded film sensitivity in stops (for viewfinder/capture lightmap boost).
+    pub film_sensitivity: f32
+    /// Client-predicted camera-stand yaw in degrees (when `on_stand`).
+    pub stand_yaw: f32
+    /// Client-predicted camera-stand pitch in degrees (when `on_stand`).
+    pub stand_pitch: f32
+    /// True when `stand_yaw`/`stand_pitch` changed and should be sent via `C2S_STAND_TURN`.
+    pub stand_turn_dirty: bool
 }
 
 /// Empty inactive `ClientViewfinder`.
@@ -81,6 +91,10 @@ pub fn ClientViewfinder.empty() -> ClientViewfinder {
         focal_range: FocalRange { min_mm: 18u16, max_mm: 55u16 },
         shutter_anim_ticks: 0u32,
         timer_rem_ticks: 0u32,
+        film_sensitivity: 0.0f32,
+        stand_yaw: 0.0f32,
+        stand_pitch: 0.0f32,
+        stand_turn_dirty: false,
     }
 }
 
@@ -164,6 +178,16 @@ pub struct ClientUiState {
     pub pending_clear_cache: bool
     /// Exposure IDs to invalidate on next render hook.
     pub pending_invalidate_ids: Vec<str>
+    /// Local player entity ID (from `S2C_CLIENT_HELLO`, `0` = use `LOCAL_PLAYER_ID`).
+    pub local_player_id: u32
+    /// True when the local player is holding a photograph or stacked photographs.
+    pub holding_photo: bool
+    /// Exposure IDs already auto-exported in this session (bounded to 256).
+    pub auto_exported_ids: Vec<str>
+    /// Server-advertised `(item_hash, meta_id)` pairs for vanilla `ItemFrame`/`GlowItemFrame` rendering.
+    pub known_frame_photos: Vec<(u64, u32)>
+    /// True when vanilla `ItemFrame` canvas bindings should be refreshed immediately.
+    pub frame_canvas_dirty: bool
 }
 
 /// Creates a fresh, closed `ClientUiState`.
@@ -208,6 +232,11 @@ pub fn ClientUiState.new() -> ClientUiState {
         pending_save_cfg: false,
         pending_clear_cache: false,
         pending_invalidate_ids: Vec.new<str>(),
+        local_player_id: 0u32,
+        holding_photo: false,
+        auto_exported_ids: Vec.new<str>(),
+        known_frame_photos: Vec.new<(u64, u32)>(),
+        frame_canvas_dirty: true,
     }
 }
 
@@ -229,6 +258,9 @@ pub fn ui_reset_session(mut ui: ClientUiState) {
     ui.pending_open_screen = SCREEN_NONE
     ui.pending_close_screen = false
     ui.outbox.clear()
+    ui.holding_photo = false
+    ui.known_frame_photos.clear()
+    ui.frame_canvas_dirty = true
 }
 
 // ---------------------------------------------------------------------------
@@ -295,13 +327,20 @@ priv fn draw_sprite_full(asset_path: str, tex_w: f32, tex_h: f32, dst: marrow.Re
 }
 
 priv fn draw_frame_image_2d(
+    mut rc: ExposureRenderCache,
+    reg: ExposureRegistries,
+    cfg: ExposureConfig,
+    exposures: Map<str, ExposureData>,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+    mut to_req: Vec<str>,
     frame: Frame,
     aged: bool,
     negative: bool,
     x: f32, y: f32, size: f32,
     with_paper: bool,
     in_album: bool,
-) needs { marrow.Ui } {
+) needs { marrow.Ui, marrow.Assets, marrow.Gpu } {
     let sx: f32 = px(x)
     let sy: f32 = px(y)
     let sz: f32 = px(size)
@@ -340,18 +379,18 @@ priv fn draw_frame_image_2d(
             draw_text_centered("exp.miss_img", "Missing", ix + isz * 0.5f32, iy + isz * 0.5f32 - 4.0f32, COL_INK_ERR, true)
         }
     } else {
-        // Honest fail-closed indicator for runtime-paletted `ExposureData` or negative-transformed
-        // 2D previews until `Ui.sprite_upload_rgba8` (GAP-EXP-02) lands in Marrow core.
-        // (Dynamic `ExposureData` renders in full RGBA8 on 3D `PhotographFrameEntity` via `Gpu.texture_upload_rgba8`.)
-        fill_rect(ix, iy, isz, isz, 0x1D1B_19FFu32)
-        draw_border(ix, iy, isz, isz, 0x4A45_40FFu32)
-        if isz >= 64.0f32 {
-            let lbl: str = if negative { "Negative preview" } else { "Dynamic exposure" }
-            draw_text_centered("exp.dyn1", lbl, ix + isz * 0.5f32, iy + isz * 0.5f32 - 12.0f32, COL_INK_LIGHT, true)
-            draw_text_centered("exp.dyn2", "Needs GAP-EXP-02", ix + isz * 0.5f32, iy + isz * 0.5f32, COL_INK_WARN, true)
-            draw_text_centered("exp.dyn3", "View in 3D Frame", ix + isz * 0.5f32, iy + isz * 0.5f32 + 12.0f32, COL_INK_GRAY, true)
+        let censor: bool = should_censor_frame(cfg, frame, local_uuid_hi, local_uuid_lo)
+        let (_, tid): (u32, u32) = ensure_photo_gpu(mut rc, frame, aged, negative, censor, reg, exposures, mut to_req)
+        let drawn: bool = if tid != 0u32 {
+            marrow.Ui.draw_gpu_tex(tid, marrow.rect(ix, iy, isz, isz), 0.0f32, 0.0f32, 1.0f32, 1.0f32, COL_WHITE, 0u32)
         } else {
-            draw_text_centered("exp.dyn_s", "RAW", ix + isz * 0.5f32, iy + isz * 0.5f32 - 4.0f32, COL_INK_WARN, true)
+            false
+        }
+        if !drawn {
+            fill_rect(ix, iy, isz, isz, 0x1D1B_19FFu32)
+            draw_border(ix, iy, isz, isz, 0x4A45_40FFu32)
+            let lbl: str = if isz >= 64.0f32 { "Loading..." } else { "..." }
+            draw_text_centered("exp.dyn_ld", lbl, ix + isz * 0.5f32, iy + isz * 0.5f32 - 4.0f32, COL_INK_GRAY, true)
         }
     }
     if with_paper && aged {
@@ -520,27 +559,27 @@ priv fn request_close(mut ui: ClientUiState) needs { marrow.Ui } {
 
 priv fn render_viewfinder_overlay(ui: ClientUiState, cfg: ExposureConfig, vp_w: f32, vp_h: f32) needs { marrow.Ui } {
     let min_dim: f32 = if vp_w < vp_h { vp_w } else { vp_h }
-    let side: f32 = px(min_dim * 0.72f32)
-    let fx: f32 = px((vp_w - side) * 0.5f32)
-    let fy: f32 = px((vp_h - side) * 0.5f32)
+    // Snap outer opening to a multiple of 16 so the 16/256 (1/16) border of `viewfinder.png` lands on exact integer pixels.
+    let outer_raw: f32 = std.f32.floor((min_dim * 0.78f32) / 16.0f32) * 16.0f32
+    let outer: f32 = if outer_raw < 128.0f32 { px(min_dim * 0.78f32) } else { outer_raw }
+    let ox: f32 = px((vp_w - outer) * 0.5f32)
+    let oy: f32 = px((vp_h - outer) * 0.5f32)
+    let vf_pad: f32 = px(outer * 0.0625f32)
+    let fx: f32 = ox + vf_pad
+    let fy: f32 = oy + vf_pad
+    let side: f32 = outer - vf_pad * 2.0f32
     let bg: u32 = argb_to_rgba(cfg.viewfinder_bg_argb)
 
-    // 4-sided dark matte letterbox around the square viewfinder aperture.
-    fill_rect(0.0f32, 0.0f32, vp_w, fy, bg)
-    fill_rect(0.0f32, fy + side, vp_w, vp_h - (fy + side), bg)
-    fill_rect(0.0f32, fy, fx, side, bg)
-    fill_rect(fx + side, fy, vp_w - (fx + side), side, bg)
-
-    // Composition guide inside the aperture.
-    let guide_path: str = match ui.vf.cam.guide {
-        .None => "",
-        .Crosshair => "assets/exposure/textures/gui/viewfinder/composition_guide/crosshair.png",
-        .Quads => "assets/exposure/textures/gui/viewfinder/composition_guide/quads.png",
-        .RuleOfThirds => "assets/exposure/textures/gui/viewfinder/composition_guide/rule_of_thirds.png",
-    }
-    if !guide_path.is_empty() {
-        let _: bool = draw_sprite_full(guide_path, 256.0f32, 256.0f32, marrow.rect(fx, fy, side, side), 0xFFFF_FFAAu32)
-    }
+    // 4-sided dark matte letterbox stopping cleanly at the outer edge of `viewfinder.png` (zero overlap seam).
+    // Also tuck 1px under the opaque 8px outer rim of `viewfinder.png` (and cover its slightly lighter outer-right edge).
+    let rim: f32 = px(outer * 0.03125f32)
+    let mx: f32 = ox + rim
+    let my: f32 = oy + rim
+    let ms: f32 = outer - rim * 2.0f32
+    fill_rect(0.0f32, 0.0f32, vp_w, my, bg)
+    fill_rect(0.0f32, my + ms, vp_w, vp_h - (my + ms), bg)
+    fill_rect(0.0f32, my, mx, ms, bg)
+    fill_rect(mx + ms, my, vp_w - (mx + ms), ms, bg)
 
     // BSOD overlay when a broken Interplanar Projector is mounted.
     if !ui.vf.bsod_error.is_empty() {
@@ -553,13 +592,25 @@ priv fn render_viewfinder_overlay(ui: ClientUiState, cfg: ExposureConfig, vp_w: 
 
     // Shutter-close blackout curtain.
     if ui.vf.shutter_anim_ticks > 0u32 {
-        fill_rect(fx, fy, side, side, 0x0A09_08F0u32)
+        fill_rect(fx, fy, side, side, 0x1F1D_1BFAu32)
     }
 
-    // Original upstream `viewfinder.png` pixel-art frame.
-    let vf_pad: f32 = px(side * 0.0714f32)
-    if !draw_sprite_full("assets/exposure/textures/gui/viewfinder/viewfinder.png", 256.0f32, 256.0f32, marrow.rect(fx - vf_pad, fy - vf_pad, side + vf_pad * 2.0f32, side + vf_pad * 2.0f32), COL_WHITE) {
+    // Original upstream `viewfinder.png` inner 240x240 pixel-art recessed bezel (crops the 8px outer margin so
+    // all 4 sides blend seamlessly into the #1F1D1B matte with crisp symmetric framing).
+    let vf_key: u64 = std.hash.xxh64("assets/exposure/textures/gui/viewfinder/viewfinder.png", 0u64)
+    if !marrow.Ui.sprite(vf_key, marrow.rect(8.0f32, 8.0f32, 240.0f32, 240.0f32), marrow.rect(mx, my, ms, ms), COL_WHITE) {
         draw_border(fx, fy, side, side, 0xD8D2_C8FFu32)
+    }
+
+    // Composition guide inside the aperture (drawn above viewfinder glass, matching upstream).
+    let guide_path: str = match ui.vf.cam.guide {
+        .None => "",
+        .Crosshair => "assets/exposure/textures/gui/viewfinder/composition_guide/crosshair.png",
+        .Quads => "assets/exposure/textures/gui/viewfinder/composition_guide/quads.png",
+        .RuleOfThirds => "assets/exposure/textures/gui/viewfinder/composition_guide/rule_of_thirds.png",
+    }
+    if !guide_path.is_empty() && ui.vf.bsod_error.is_empty() {
+        let _: bool = draw_sprite_full(guide_path, 256.0f32, 256.0f32, marrow.rect(fx, fy, side, side), 0xFFFF_FFAAu32)
     }
 
     // Top telemetry strip (sharp pixel HUD plate).
@@ -602,7 +653,7 @@ priv fn render_viewfinder_overlay(ui: ClientUiState, cfg: ExposureConfig, vp_w: 
 priv fn render_camera_controls(mut ui: ClientUiState, cfg: ExposureConfig, vp_w: f32, vp_h: f32) needs { marrow.Ui } {
     render_viewfinder_overlay(ui, cfg, vp_w, vp_h)
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
-    let bw: f32 = 304.0f32
+    let bw: f32 = 368.0f32
     let bh: f32 = 48.0f32
     let bx: f32 = px((vp_w - bw) * 0.5f32)
     let by: f32 = px(vp_h - bh - 8.0f32)
@@ -637,25 +688,37 @@ priv fn render_camera_controls(mut ui: ClientUiState, cfg: ExposureConfig, vp_w:
         let gb: u8 = match ng { .None => 0u8, .Crosshair => 1u8, .Quads => 2u8, .RuleOfThirds => 3u8 }
         ui.outbox.push(pkt_c2s_camera_setting(CAM_SET_GUIDE, gb, 0.0f32))
     }
-    if kit_vanilla.mc_button_sdk(th, "exp.ctrl.timer", "T:${self_timer_label(ui.vf.cam.self_timer)}", true, marrow.rect(bx + 232.0f32, r1y, 66.0f32, 18.0f32)) {
+    if kit_vanilla.mc_button_sdk(th, "exp.ctrl.timer", "T:${self_timer_label(ui.vf.cam.self_timer)}", true, marrow.rect(bx + 232.0f32, r1y, 58.0f32, 18.0f32)) {
         let nt: SelfTimer = self_timer_cycle(ui.vf.cam.self_timer)
         ui.vf.cam.self_timer = nt
         let tb: u8 = match nt { .Off => 0u8, .One => 1u8, .Two => 2u8, .Five => 3u8, .Ten => 4u8 }
         ui.outbox.push(pkt_c2s_camera_setting(CAM_SET_TIMER, tb, 0.0f32))
     }
+    if ui.vf.on_stand {
+        if kit_vanilla.mc_button_sdk(th, "exp.ctrl.att", "Attach", true, marrow.rect(bx + 294.0f32, r1y, 68.0f32, 18.0f32)) {
+            ui.outbox.push(pkt_op(C2S_OPEN_CAMERA_ATT))
+        }
+    } else {
+        let slbl: str = if ui.vf.cam.selfie { "Selfie:ON" } else { "Selfie" }
+        if kit_vanilla.mc_button_sdk(th, "exp.ctrl.selfie", slbl, true, marrow.rect(bx + 294.0f32, r1y, 68.0f32, 18.0f32)) {
+            let ns: bool = !ui.vf.cam.selfie
+            ui.vf.cam.selfie = ns
+            ui.outbox.push(pkt_c2s_camera_setting(CAM_SET_SELFIE, if ns { 1u8 } else { 0u8 }, 0.0f32))
+        }
+    }
 
     // Row 2: Zoom slider, Shoot, Done
     let r2y: f32 = by + 26.0f32
     let fl_mm: u32 = std.f32.round(focal_length_at_zoom(ui.vf.focal_range, ui.vf.cam.zoom)).to_u32()
-    let nz: f32 = kit_vanilla.mc_slider_sdk(th, "exp.ctrl.zoom", "Zoom ${fl_mm}mm", ui.vf.cam.zoom, 0.0f32, 1.0f32, 0.05f32, marrow.rect(bx + 6.0f32, r2y, 144.0f32, 17.0f32))
+    let nz: f32 = kit_vanilla.mc_slider_sdk(th, "exp.ctrl.zoom", "Zoom ${fl_mm}mm", ui.vf.cam.zoom, 0.0f32, 1.0f32, 0.05f32, marrow.rect(bx + 6.0f32, r2y, 206.0f32, 17.0f32))
     if nz != ui.vf.cam.zoom {
         ui.vf.cam.zoom = nz
         ui.outbox.push(pkt_c2s_camera_setting(CAM_SET_ZOOM, 0u8, nz))
     }
-    if kit_vanilla.mc_button_sdk(th, "exp.ctrl.shoot", "Release", true, marrow.rect(bx + 154.0f32, r2y, 74.0f32, 17.0f32)) {
+    if kit_vanilla.mc_button_sdk(th, "exp.ctrl.shoot", "Release", true, marrow.rect(bx + 216.0f32, r2y, 74.0f32, 17.0f32)) {
         ui.outbox.push(pkt_op(C2S_CAMERA_RELEASE))
     }
-    if kit_vanilla.mc_button_sdk(th, "exp.ctrl.done", "Done", true, marrow.rect(bx + 232.0f32, r2y, 66.0f32, 17.0f32)) {
+    if kit_vanilla.mc_button_sdk(th, "exp.ctrl.done", "Done", true, marrow.rect(bx + 294.0f32, r2y, 68.0f32, 17.0f32)) {
         request_close(mut ui)
     }
 }
@@ -722,7 +785,7 @@ priv fn render_camera_attachments(mut ui: ClientUiState, ids: IdTable, reg: Expo
 // 3. Lightroom Screen
 // ---------------------------------------------------------------------------
 
-priv fn render_lightroom(mut ui: ClientUiState, ids: IdTable, cfg: ExposureConfig, vp_w: f32, vp_h: f32) needs { marrow.Ui, marrow.Input } {
+priv fn render_lightroom(mut ui: ClientUiState, mut rc: ExposureRenderCache, reg: ExposureRegistries, exposures: Map<str, ExposureData>, mut to_req: Vec<str>, ids: IdTable, cfg: ExposureConfig, vp_w: f32, vp_h: f32) needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.Gpu } {
     fill_rect(0.0f32, 0.0f32, vp_w, vp_h, COL_BACKDROP)
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
     let pw: f32 = 200.0f32
@@ -746,7 +809,7 @@ priv fn render_lightroom(mut ui: ClientUiState, ids: IdTable, cfg: ExposureConfi
     let sel: u64 = ui.lr.selected_frame.to_u64()
     let has_sel: bool = sel < fc
     if has_sel {
-        draw_frame_image_2d(ui.lr_frames[sel], false, false, wx + 6.0f32, wy + 6.0f32, 56.0f32, false, false)
+        draw_frame_image_2d(mut rc, reg, cfg, exposures, ui.local_uuid_hi, ui.local_uuid_lo, mut to_req, ui.lr_frames[sel], false, false, wx + 6.0f32, wy + 6.0f32, 56.0f32, false, false)
         // Channel badge for chromatic B&W frames.
         let ch: ColorChannel = ui.lr_frames[sel].color_channel
         if ch != .None {
@@ -852,7 +915,7 @@ priv fn render_lightroom(mut ui: ClientUiState, ids: IdTable, cfg: ExposureConfi
 // 4. Photograph & Film Frame Inspect Screen
 // ---------------------------------------------------------------------------
 
-priv fn render_photograph_screen(mut ui: ClientUiState, vp_w: f32, vp_h: f32) needs { marrow.Ui } {
+priv fn render_photograph_screen(mut ui: ClientUiState, mut rc: ExposureRenderCache, reg: ExposureRegistries, cfg: ExposureConfig, exposures: Map<str, ExposureData>, mut to_req: Vec<str>, vp_w: f32, vp_h: f32) needs { marrow.Ui, marrow.Assets, marrow.Gpu } {
     fill_rect(0.0f32, 0.0f32, vp_w, vp_h, 0x0000_00C0u32)
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
     let min_d: f32 = if vp_w < vp_h { vp_w } else { vp_h }
@@ -863,13 +926,13 @@ priv fn render_photograph_screen(mut ui: ClientUiState, vp_w: f32, vp_h: f32) ne
 
     let n: u64 = ui.view_frames.len()
     if n == 0u64 {
-        draw_frame_image_2d(Frame.empty(), false, false, x, y, sz, true, false)
+        draw_frame_image_2d(mut rc, reg, cfg, exposures, ui.local_uuid_hi, ui.local_uuid_lo, mut to_req, Frame.empty(), false, false, x, y, sz, true, false)
     } else {
         if ui.view_idx >= n { ui.view_idx = n - 1u64 }
         let idx: u64 = ui.view_idx
         let aged: bool = idx < ui.view_aged.len() && ui.view_aged[idx]
         let is_film: bool = ui.screen == SCREEN_FILM_INSPECT
-        draw_frame_image_2d(ui.view_frames[idx], aged, ui.view_negative, x, y, sz, !is_film, false)
+        draw_frame_image_2d(mut rc, reg, cfg, exposures, ui.local_uuid_hi, ui.local_uuid_lo, mut to_req, ui.view_frames[idx], aged, ui.view_negative, x, y, sz, !is_film, false)
         if is_film {
             draw_border(x - 2.0f32, y - 2.0f32, sz + 4.0f32, sz + 4.0f32, 0xD8D0_C0FFu32)
         }
@@ -905,7 +968,7 @@ priv fn render_photograph_screen(mut ui: ClientUiState, vp_w: f32, vp_h: f32) ne
 // 5. Album Screen (Editable + Signing) & Album View Screen (Signed / Lectern)
 // ---------------------------------------------------------------------------
 
-priv fn render_album_screen(mut ui: ClientUiState, ids: IdTable, editable: bool, vp_w: f32, vp_h: f32) needs { marrow.Ui } {
+priv fn render_album_screen(mut ui: ClientUiState, mut rc: ExposureRenderCache, reg: ExposureRegistries, cfg: ExposureConfig, exposures: Map<str, ExposureData>, mut to_req: Vec<str>, ids: IdTable, editable: bool, vp_w: f32, vp_h: f32) needs { marrow.Ui, marrow.Assets, marrow.Gpu } {
     fill_rect(0.0f32, 0.0f32, vp_w, vp_h, COL_BACKDROP)
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
     let bw: f32 = 296.0f32
@@ -956,7 +1019,7 @@ priv fn render_album_screen(mut ui: ClientUiState, ids: IdTable, editable: bool,
             let img_x: f32 = px0 + 12.0f32
             let img_y: f32 = py0 + 12.0f32
             if pg.has_photo {
-                draw_frame_image_2d(pg.photo.frame, pg.aged, false, img_x, img_y, 96.0f32, true, true)
+                draw_frame_image_2d(mut rc, reg, cfg, exposures, ui.local_uuid_hi, ui.local_uuid_lo, mut to_req, pg.photo.frame, pg.aged, false, img_x, img_y, 96.0f32, true, true)
                 if editable {
                     if kit_vanilla.mc_button_sdk(th, "exp.alb.rm$side_i", "x", true, marrow.rect(img_x + 82.0f32, img_y - 2.0f32, 14.0f32, 14.0f32)) {
                         ui.outbox.push(pkt_c2s_album_photo(pi.to_u8(), 1u8, 0u16))
@@ -998,8 +1061,14 @@ priv fn render_album_screen(mut ui: ClientUiState, ids: IdTable, editable: bool,
 
     // Bottom bar: Prev, Sign/Take, Done, Next.
     let by: f32 = y + bh + 6.0f32
+    if !editable && !ui.album_title.is_empty() {
+        draw_text_centered("exp.alb.hdr", "${ui.album_title} - ${ui.album_author}", vp_w * 0.5f32, y - 12.0f32, COL_INK_LIGHT, true)
+    }
     if kit_vanilla.mc_button_sdk(th, "exp.alb.prev", "< Prev", ui.album_spread >= 2u64, marrow.rect(x, by, 54.0f32, 18.0f32)) {
         ui.album_spread -= 2u64
+        if ui.album_is_lectern {
+            ui.outbox.push(pkt_c2s_lectern_page((ui.album_spread / 2u64).to_u16()))
+        }
         let _: bool = marrow.Ui.play_client_sound(content.id_hash_full("minecraft:item.book.page_turn"), marrow.SOUND_SOURCE_UI, 1.0f32, 1.0f32, true, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
     }
     if editable {
@@ -1012,14 +1081,15 @@ priv fn render_album_screen(mut ui: ClientUiState, ids: IdTable, editable: bool,
             request_close(mut ui)
             return
         }
-    } else if !ui.album_title.is_empty() {
-        draw_text_centered("exp.alb.hdr", "${ui.album_title} - ${ui.album_author}", vp_w * 0.5f32, y - 12.0f32, COL_INK_LIGHT, true)
     }
     if kit_vanilla.mc_button_sdk(th, "exp.alb.done", "Done", true, marrow.rect(x + 150.0f32, by, 68.0f32, 18.0f32)) {
         request_close(mut ui)
     }
     if kit_vanilla.mc_button_sdk(th, "exp.alb.next", "Next >", ui.album_spread + 2u64 < total, marrow.rect(x + bw - 54.0f32, by, 54.0f32, 18.0f32)) {
         ui.album_spread += 2u64
+        if ui.album_is_lectern {
+            ui.outbox.push(pkt_c2s_lectern_page((ui.album_spread / 2u64).to_u16()))
+        }
         let _: bool = marrow.Ui.play_client_sound(content.id_hash_full("minecraft:item.book.page_turn"), marrow.SOUND_SOURCE_UI, 1.0f32, 1.0f32, true, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
     }
 }
@@ -1059,7 +1129,7 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
     fill_rect(0.0f32, 0.0f32, vp_w, vp_h, COL_BACKDROP)
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
     let pw: f32 = 280.0f32
-    let ph: f32 = 212.0f32
+    let ph: f32 = 234.0f32
     let x: f32 = px((vp_w - pw) * 0.5f32)
     let y: f32 = px((vp_h - ph) * 0.5f32)
     let pr: marrow.Rect = marrow.rect(x, y, pw, ph)
@@ -1079,7 +1149,7 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
     let wx: f32 = x + 8.0f32
     let wy: f32 = y + 42.0f32
     let ww: f32 = pw - 16.0f32
-    let wh: f32 = 136.0f32
+    let wh: f32 = 158.0f32
     let _: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "exp.cfg.well", marrow.rect(wx, wy, ww, wh))
     let rx: f32 = wx + 6.0f32
     let rw: f32 = ww - 12.0f32
@@ -1091,7 +1161,8 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
         cfg.camera_shows_film_bar = kit_vanilla.mc_toggle_sdk(th, "exp.c.cb", "Film bar on camera icon", cfg.camera_shows_film_bar, marrow.rect(rx, wy + 48.0f32, rw, 18.0f32))
         cfg.photograph_photographer_tooltip = kit_vanilla.mc_toggle_sdk(th, "exp.c.pp", "Show photographer tooltip", cfg.photograph_photographer_tooltip, marrow.rect(rx, wy + 69.0f32, rw, 18.0f32))
         cfg.album_show_photos_count = kit_vanilla.mc_toggle_sdk(th, "exp.c.ac", "Album photo count tooltip", cfg.album_show_photos_count, marrow.rect(rx, wy + 90.0f32, rw, 18.0f32))
-        let cd: f32 = kit_vanilla.mc_slider_sdk(th, "exp.c.cull", "Frame cull: ${cfg.photo_frame_culling_distance}m", cfg.photo_frame_culling_distance.to_f32(), 8.0f32, 128.0f32, 8.0f32, marrow.rect(rx, wy + 111.0f32, rw, 18.0f32))
+        cfg.photograph_renders_in_item_frame = kit_vanilla.mc_toggle_sdk(th, "exp.c.if", "Photos in item frames", cfg.photograph_renders_in_item_frame, marrow.rect(rx, wy + 111.0f32, rw, 18.0f32))
+        let cd: f32 = kit_vanilla.mc_slider_sdk(th, "exp.c.cull", "Frame cull: ${cfg.photo_frame_culling_distance}m", cfg.photo_frame_culling_distance.to_f32(), 8.0f32, 128.0f32, 8.0f32, marrow.rect(rx, wy + 132.0f32, rw, 18.0f32))
         cfg.photo_frame_culling_distance = std.f32.round(cd).to_u32()
     } else if ui.cfg_tab == 1u8 {
         cfg.viewfinder_middle_click_controls = kit_vanilla.mc_toggle_sdk(th, "exp.v.mm", "Middle-click opens controls", cfg.viewfinder_middle_click_controls, marrow.rect(rx, wy + 6.0f32, rw, 18.0f32))
@@ -1099,7 +1170,8 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
         cfg.keep_post_effect = kit_vanilla.mc_toggle_sdk(th, "exp.v.kp", "Keep filter shader on exit", cfg.keep_post_effect, marrow.rect(rx, wy + 48.0f32, rw, 18.0f32))
         cfg.censor_projected_by_others = kit_vanilla.mc_toggle_sdk(th, "exp.v.cp", "Censor others' projected", cfg.censor_projected_by_others, marrow.rect(rx, wy + 69.0f32, rw, 18.0f32))
         cfg.censor_all_by_others = kit_vanilla.mc_toggle_sdk(th, "exp.v.ca", "Censor all others' photos", cfg.censor_all_by_others, marrow.rect(rx, wy + 90.0f32, rw, 18.0f32))
-        let zs: f32 = kit_vanilla.mc_slider_sdk(th, "exp.v.zs", "Zoom sens: ${std.f32.round(cfg.viewfinder_zoom_sensitivity * 100.0f32).to_u32()}%", cfg.viewfinder_zoom_sensitivity, 0.0f32, 1.0f32, 0.05f32, marrow.rect(rx, wy + 111.0f32, rw, 18.0f32))
+        cfg.export_viewed_photographs = kit_vanilla.mc_toggle_sdk(th, "exp.v.ae", "Auto-export viewed PNGs", cfg.export_viewed_photographs, marrow.rect(rx, wy + 111.0f32, rw, 18.0f32))
+        let zs: f32 = kit_vanilla.mc_slider_sdk(th, "exp.v.zs", "Zoom sens: ${std.f32.round(cfg.viewfinder_zoom_sensitivity * 100.0f32).to_u32()}%", cfg.viewfinder_zoom_sensitivity, 0.0f32, 1.0f32, 0.05f32, marrow.rect(rx, wy + 132.0f32, rw, 18.0f32))
         cfg.viewfinder_zoom_sensitivity = zs
     } else if ui.cfg_tab == 2u8 {
         cfg.right_click_hotswap = kit_vanilla.mc_toggle_sdk(th, "exp.s.hs", "Inventory RMB hotswap", cfg.right_click_hotswap, marrow.rect(rx, wy + 6.0f32, rw, 18.0f32))
@@ -1108,6 +1180,7 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
         cfg.projecting_enabled = kit_vanilla.mc_toggle_sdk(th, "exp.s.pe", "Local PNG projecting", cfg.projecting_enabled, marrow.rect(rx, wy + 69.0f32, rw, 18.0f32))
         cfg.loot_chests = kit_vanilla.mc_toggle_sdk(th, "exp.s.lc", "Chest loot injection", cfg.loot_chests, marrow.rect(rx, wy + 90.0f32, rw, 18.0f32))
         cfg.signed_album_glint = kit_vanilla.mc_toggle_sdk(th, "exp.s.sg", "Signed album glint", cfg.signed_album_glint, marrow.rect(rx, wy + 111.0f32, rw, 18.0f32))
+        cfg.different_developing_potion_colors = kit_vanilla.mc_toggle_sdk(th, "exp.s.tp", "Tint developing potions", cfg.different_developing_potion_colors, marrow.rect(rx, wy + 132.0f32, rw, 18.0f32))
     } else {
         let lr_l: f32 = kit_vanilla.mc_slider_sdk(th, "exp.l.ll", "Min light: ${cfg.lightroom_light_requirement}", cfg.lightroom_light_requirement.to_f32(), 0.0f32, 15.0f32, 1.0f32, marrow.rect(rx, wy + 6.0f32, rw, 18.0f32))
         cfg.lightroom_light_requirement = std.f32.round(lr_l).to_u8()
@@ -1122,13 +1195,23 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
         let ex: f32 = kit_vanilla.mc_slider_sdk(th, "exp.l.ex", "Export scale: x${cfg.export_size_multiplier}", cfg.export_size_multiplier.to_f32(), 1.0f32, 10.0f32, 1.0f32, marrow.rect(rx, wy + 111.0f32, rw, 18.0f32))
         cfg.export_size_multiplier = std.f32.round(ex).to_u32()
     }
-    if cfg != before { ui.cfg_dirty = true }
+    if cfg != before {
+        ui.cfg_dirty = true
+        ui.pending_save_cfg = true
+        if cfg.photograph_renders_in_item_frame != before.photograph_renders_in_item_frame {
+            ui.frame_canvas_dirty = true
+        }
+    }
 
-    if kit_vanilla.mc_button_sdk(th, "exp.cfg.reset", "Reset", true, marrow.rect(x + 8.0f32, y + ph - 26.0f32, 84.0f32, 18.0f32)) {
+    if kit_vanilla.mc_button_sdk(th, "exp.cfg.reset", "Reset", true, marrow.rect(x + 8.0f32, y + ph - 26.0f32, 78.0f32, 18.0f32)) {
         cfg = ExposureConfig.default()
         ui.cfg_dirty = true
+        ui.frame_canvas_dirty = true
     }
-    if kit_vanilla.mc_button_sdk(th, "exp.cfg.done", "Done", true, marrow.rect(x + pw - 92.0f32, y + ph - 26.0f32, 84.0f32, 18.0f32)) {
+    if kit_vanilla.mc_button_sdk(th, "exp.cfg.exports", "Exports", true, marrow.rect(x + 96.0f32, y + ph - 26.0f32, 88.0f32, 18.0f32)) {
+        let _: bool = marrow.Ui.open_known_folder(marrow.KNOWN_FOLDER_MOD_EXPORTS)
+    }
+    if kit_vanilla.mc_button_sdk(th, "exp.cfg.done", "Done", true, marrow.rect(x + pw - 86.0f32, y + ph - 26.0f32, 78.0f32, 18.0f32)) {
         request_close(mut ui)
     }
 }
@@ -1136,10 +1219,13 @@ priv fn render_config_screen(mut ui: ClientUiState, mut cfg: ExposureConfig, vp_
 /// Top-level `on_hud_2d` renderer. Never leaks overlays onto vanilla `TitleScreen`/`PauseScreen`/`ChatScreen`.
 pub fn render_hud_and_screens(
     mut ui: ClientUiState,
+    mut rc: ExposureRenderCache,
     mut cfg: ExposureConfig,
     ids: IdTable,
     reg: ExposureRegistries,
-) needs { marrow.Ui, marrow.Input, marrow.Data } {
+    exposures: Map<str, ExposureData>,
+    mut to_req: Vec<str>,
+) needs { marrow.Ui, marrow.Input, marrow.Data, marrow.Assets, marrow.Gpu } {
     let (vp_w, vp_h): (f32, f32) = marrow.Ui.viewport()
     if !(vp_w > 0.0f32) || !(vp_h > 0.0f32) { return }
 
@@ -1186,13 +1272,13 @@ pub fn render_hud_and_screens(
         if ui.screen == SCREEN_CAMERA_ATTACHMENTS {
             render_camera_attachments(mut ui, ids, reg, cfg, vp_w, vp_h)
         } else if ui.screen == SCREEN_LIGHTROOM {
-            render_lightroom(mut ui, ids, cfg, vp_w, vp_h)
+            render_lightroom(mut ui, mut rc, reg, exposures, mut to_req, ids, cfg, vp_w, vp_h)
         } else if ui.screen == SCREEN_PHOTOGRAPH || ui.screen == SCREEN_FILM_INSPECT {
-            render_photograph_screen(mut ui, vp_w, vp_h)
+            render_photograph_screen(mut ui, mut rc, reg, cfg, exposures, mut to_req, vp_w, vp_h)
         } else if ui.screen == SCREEN_ALBUM {
-            render_album_screen(mut ui, ids, true, vp_w, vp_h)
+            render_album_screen(mut ui, mut rc, reg, cfg, exposures, mut to_req, ids, true, vp_w, vp_h)
         } else if ui.screen == SCREEN_ALBUM_VIEW {
-            render_album_screen(mut ui, ids, false, vp_w, vp_h)
+            render_album_screen(mut ui, mut rc, reg, cfg, exposures, mut to_req, ids, false, vp_w, vp_h)
         } else if ui.screen == SCREEN_ITEM_RENAME {
             render_rename_screen(mut ui, vp_w, vp_h)
         } else if ui.screen == SCREEN_CAMERA_CONTROLS {

@@ -187,13 +187,22 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     pack.add_item(EXP_NS, "signed_album", make_item_def(1u16, use_c, 18u32, true))
     pack.add_item(EXP_NS, "broken_interplanar_projector", make_item_def(64u16, 0u32, 19u32, true))
 
-    // `MITX`: suppress re-equip bobbing on `camera` and `album` when state components update.
+    // `MITX`: suppress re-equip bobbing on `camera`/`album`, and mark `album`/`signed_album` as vanilla lectern books.
     let no_reequip: content.ItemExtras = content.item_extras_empty()
     no_reequip.flags = content.MITX_FLAG_NO_REEQUIP_ANIM
     let _: bool = pack.set_item_extras(EXP_NS, "camera", no_reequip)
-    let no_reequip2: content.ItemExtras = content.item_extras_empty()
-    no_reequip2.flags = content.MITX_FLAG_NO_REEQUIP_ANIM
-    let _: bool = pack.set_item_extras(EXP_NS, "album", no_reequip2)
+    let album_ex: content.ItemExtras = content.item_extras_empty()
+    album_ex.flags = content.MITX_FLAG_NO_REEQUIP_ANIM | content.MITX_FLAG_LECTERN_BOOK
+    let _: bool = pack.set_item_extras(EXP_NS, "album", album_ex)
+    let signed_ex: content.ItemExtras = content.item_extras_empty()
+    signed_ex.flags = content.MITX_FLAG_LECTERN_BOOK
+    let _: bool = pack.set_item_extras(EXP_NS, "signed_album", signed_ex)
+
+    // `MIT2`: extend anvil rename limit from 50 to 150 chars for Interplanar Projectors (and photograph captions).
+    content.ContentPackBuilder.set_item_max_anvil_name_len(mut pack, EXP_NS, "interplanar_projector", 150u8)
+    content.ContentPackBuilder.set_item_max_anvil_name_len(mut pack, EXP_NS, "broken_interplanar_projector", 150u8)
+    content.ContentPackBuilder.set_item_max_anvil_name_len(mut pack, EXP_NS, "photograph", 150u8)
+    content.ContentPackBuilder.set_item_max_anvil_name_len(mut pack, EXP_NS, "aged_photograph", 150u8)
 
     // `MITD`: film-roll exposure progress bars (visible when `value > 0`, rounded 13px width).
     let _: bool = pack.set_item_bar(EXP_NS, "black_and_white_film", COMP_BAR_VAL, COMP_BAR_MAX, 16u32, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, BAR_RGB_BW, content.BAR_FLAG_ROUND_WIDTH)
@@ -214,22 +223,15 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
     // Dynamic glint on `signed_album` (driven by `COMP_FOIL` so `signed_album_glint` config controls it).
     let _: bool = pack.set_item_bar(EXP_NS, "signed_album", COMP_FOIL, "", 1u32, content.BAR_VIS_NONE, content.BAR_COLOR_FIXED_RGB, 0u32, content.BAR_FLAG_FOIL_WHEN_POSITIVE)
 
-    // 4. Entities (3 non-living `MarrowPlainEntity` registrations; note GAP-EXP-05 for
-    //    `HangingEntity` dynamic 1x1/2x2/3x3 6-way AABB and `hurtServer` -> `HOOK_COMBAT_DAMAGE`).
-    //    Keep `ENT_NO_PHYSICS` unset so `isPickable()` is `true` for `HOOK_ENTITY_INTERACT`!
-    //    Keep `ENT_INVULNERABLE` set on `MarrowPlainEntity` until GAP-EXP-05 lands so punching
-    //    cannot silently `discard()` and void a mounted photograph or camera without firing a hook.
-    //    NOTE (GAP-EXP-00): On snap-bb690a97, Mc264FluidsClient.registerPlainEntityRenderers:125
-    //    registers the non-capturing singleton lambda `NoopRenderer::new` for every ENT_NON_LIVING
-    //    type, crashing MappedRegistry.register on the 2nd ENT_NON_LIVING entity at bootstrap.
-    //    Until GAP-EXP-00 lands, only `photograph_frame` carries ENT_NON_LIVING so the working
-    //    slice boots; restore ENT_NON_LIVING on all 3 (plus ENT_BASE_HANGING from GAP-EXP-05)
-    //    before tagging v0.0.1. Anchors are respawned 1:1 from SAVE_KEY_WORLD (no ENT_SAVEABLE dupes).
-    let frame_flags: u32 = content.ENT_NON_LIVING | content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_INVULNERABLE
-    let glass_flags: u32 = content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_INVULNERABLE
+    // 4. Entities (3 non-living `MarrowPlainEntity` registrations).
+    //    All 3 forward `hurtServer` to `HOOK_COMBAT_DAMAGE`, support synced custom AABBs and
+    //    `getPickResult()`, and keep `ENT_NO_PHYSICS` unset so `isPickable()` is `true`.
+    //    `camera_stand` omits `ENT_NO_GRAVITY` for gravity and sets `ENT_CAN_RIDE_BOAT`.
+    //    Anchors are respawned 1:1 from `SAVE_KEY_WORLD` (no `ENT_SAVEABLE` duplicates).
+    let frame_flags: u32 = content.ENT_NON_LIVING | content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_NO_FLUID_PUSH
     pack.add_entity(EXP_NS, "photograph_frame", make_plain_entity(0.75f32, 0.75f32, 0.0f32, 20u8, frame_flags, 1u32))
-    pack.add_entity(EXP_NS, "glass_photograph_frame", make_plain_entity(0.75f32, 0.75f32, 0.0f32, 20u8, glass_flags, 2u32))
-    let stand_flags: u32 = content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_INVULNERABLE
+    pack.add_entity(EXP_NS, "glass_photograph_frame", make_plain_entity(0.75f32, 0.75f32, 0.0f32, 20u8, frame_flags, 2u32))
+    let stand_flags: u32 = content.ENT_NON_LIVING | content.ENT_SUMMONABLE | content.ENT_PUSHABLE | content.ENT_CAN_RIDE_BOAT
     pack.add_entity(EXP_NS, "camera_stand", make_plain_entity(0.7f32, 1.6f32, 1.40625f32, 3u8, stand_flags, 3u32))
 
     // 5. Sound events (36, matching `assets/exposure/sounds.json`).

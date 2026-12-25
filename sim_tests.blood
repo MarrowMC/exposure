@@ -210,10 +210,7 @@ test "sim: anti-exploit C2S (unsolicited upload, spoofed creative print, out-of-
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l1.value)
             assert sl[0u64].exposure_ids.is_empty()
             // Now whitelist `evil_1` for Alice (1), NOT Mallory (2).
-            sl[0u64].expected_uploads.push(ExpectedUpload {
-                player_id: 1u32, exposure_id: "evil_1", exp_type: .Color,
-                is_projection: false, give_photograph: true, camera_slot: 0xFFFFu16, expire_tick: 1000u64,
-            })
+            sl[0u64].expected_uploads.push(expected_upload_simple(1u32, "evil_1", .Color, false, true, 0xFFFFu16, 1000u64))
             marrow.state_release<std.Box<LiveState>>(move l1)
         }
         // Mallory still rejected!
@@ -307,6 +304,184 @@ test "sim: anti-exploit C2S (unsolicited upload, spoofed creative print, out-of-
         on_world_render_instanced()
         on_client_tick()
         on_server_tick()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim: live capture poll, export sandbox, combat damage, lectern album, and detached stand look" {
+    let sim = marrow.sim_new()
+    setup_exp_sim(sim)
+    let ids: IdTable = IdTable.new()
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        add_sim_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, 0.5f64, marrow.GAME_MODE_SURVIVAL)
+
+        // 1. Live pre-HUD capture request -> poll -> process -> local cache (GAP-EXP-01).
+        let rgba: Vec<u8> = Vec.filled<u8>(64u64 * 64u64 * 4u64, 255u8)
+        let k: u64 = 0u64
+        while k < 64u64 * 64u64 {
+            let o: u64 = k * 4u64
+            rgba[o] = 200u8; rgba[o + 1u64] = 80u8; rgba[o + 2u64] = 60u8; rgba[o + 3u64] = 255u8
+            k += 1u64
+        }
+        assert marrow.sim_enqueue_capture_rgba8(sim, 64u32, 64u32, rgba.view_of())
+        if claim_state() is .Some(l1) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l1.value)
+            sl[0u64].pending_captures.push(PendingCapture {
+                exposure_id: "sim_cap_1", frame_size: 32u32, exp_type: .Color,
+                shutter_idx: SHUTTER_SPEED_DEFAULT_IDX, style: FilmStyle.empty(),
+                palette_id: PALETTE_ID_MAP_COLORS_PLUS, delay_ticks: 0u8,
+                crop_frac: VIEWFINDER_APERTURE_FRAC, apply_cpu_filter: false, filter_shader: "", single_channel: .None,
+                lightmap_boost: marrow.LIGHTMAP_BRIGHTNESS_INHERIT,
+                has_pose: false, px: 0.0f64, py: 0.0f64, pz: 0.0f64, pyaw: 0.0f32, ppitch: 0.0f32, pfov_mm: 18.0f32,
+                primed_frames: 0u8, req_id: 0u64, submitted_tick: 0u64,
+            })
+            marrow.state_release<std.Box<LiveState>>(move l1)
+        }
+        on_frame_begin()
+        on_client_tick()
+        if claim_state() is .Some(l2) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l2.value)
+            assert sl[0u64].pending_captures.is_empty()
+            assert sl[0u64].exposures.get_view("sim_cap_1").is_some()
+            assert sl[0u64].render.potion_colors_synced
+            // 2. Queue valid PNG export + traversal refusal (GAP-EXP-04).
+            sl[0u64].pending_exports.push(.Exposure {
+                exposure_id: "sim_cap_1", rel_path: "sim_cap_1.png", size: 2u32, look: .Regular, notify: true, retries: 0u8,
+            })
+            sl[0u64].pending_exports.push(.Palette {
+                palette_id: PALETTE_ID_MAP_COLORS_PLUS, as_png: false, rel_path: "../escape.json",
+            })
+            marrow.state_release<std.Box<LiveState>>(move l2)
+        }
+        assert marrow.Files.write_export("../evil.png", rgba.view_of()) != marrow.FILES_EXPORT_OK
+        assert marrow.Files.write_export("CON.png", rgba.view_of()) != marrow.FILES_EXPORT_OK
+        assert marrow.Files.write_export("bad.jar", rgba.view_of()) != marrow.FILES_EXPORT_OK
+        on_client_tick()
+        on_client_tick()
+
+        // 3. World-swap / respawn triggers potion-tint re-sync (GAP-EXP-08).
+        marrow.sim_bump_camera_respawn_seq(sim)
+        on_client_tick()
+        if claim_state() is .Some(l3) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l3.value)
+            assert sl[0u64].render.potion_colors_synced
+            assert sl[0u64].render.world_bindings_dirty
+            marrow.state_release<std.Box<LiveState>>(move l3)
+        }
+
+        // 4. Plain-entity combat damage: frame pops photo first, breaks second; stand wobbles then breaks (GAP-EXP-05).
+        let feid: ai.EntityId = ai.EntityId { bits: 0x0000_0001_0000_0055u64 }
+        let seid: ai.EntityId = ai.EntityId { bits: 0x0000_0001_0000_0056u64 }
+        if claim_state() is .Some(l4) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l4.value)
+            let pf: Frame = Frame.empty()
+            pf.identifier = "sim_cap_1"
+            sl[0u64].frames.push(PhotoFrameRecord {
+                uid: 90u64, entity_id: feid, dim: 0i32, x: 2i32, y: 65i32, z: 2i32,
+                facing: DIR_NORTH, is_glass: false, size: 1u8, rotation: 0u8, glowing: false,
+                has_photo: true, photo_aged: false,
+                photo: PhotographData { frame: pf, exp_type: .Color, generation: 0u8 }, photo_name: "",
+            })
+            sl[0u64].stands.push(CameraStandRecord {
+                uid: 91u64, entity_id: seid, dim: 0i32, x: 0.5f64, y: 64.0f64, z: 2.5f64,
+                yaw: 0.0f32, pitch: 0.0f32,
+                camera: StoredStack { item_hash: ids.camera, count: 1u32, meta_id: 0u32 },
+                owner_uuid_hi: 0u64, owner_uuid_lo: 0u64, cooldown: 0u32,
+                malfunctioned: false, last_powered: false, operator_id: 0u32, hurt_ticks: 0u16, damage: 0.0f32,
+            })
+            // 5. Detached stand viewfinder + captured look delta (GAP-EXP-03).
+            sl[0u64].ui.vf.active = true
+            sl[0u64].ui.vf.on_stand = true
+            sl[0u64].ui.vf.stand_uid = 91u64
+            sl[0u64].ui.vf.stand_yaw = 10.0f32
+            sl[0u64].ui.vf.stand_pitch = 0.0f32
+            marrow.state_release<std.Box<LiveState>>(move l4)
+        }
+        marrow.sim_push_captured_look(sim, 15.0f32, -5.0f32)
+        on_frame_begin()
+        if claim_state() is .Some(l5) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l5.value)
+            assert sl[0u64].render.detached_applied
+            assert sl[0u64].ui.vf.stand_yaw > 10.0f32
+            assert sl[0u64].ui.vf.stand_pitch < 0.0f32
+            assert sl[0u64].ui.vf.stand_turn_dirty
+            sl[0u64].ui.vf.active = false
+            marrow.state_release<std.Box<LiveState>>(move l5)
+        }
+        on_frame_begin()
+        if claim_state() is .Some(l6) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l6.value)
+            assert !sl[0u64].render.detached_applied
+            assert !sl[0u64].render.vf_overrides_applied
+            assert sl[0u64].render.last_input_cap == 0u32
+            marrow.state_release<std.Box<LiveState>>(move l6)
+        }
+
+        // Hit 1 on frame -> pops photo, frame remains.
+        marrow.sim_set_combat_info(sim, marrow.CombatEventInfo {
+            attacker_id: 1u64, target_id: feid.bits, weapon_hash: 0u64, damage_in: 1.0f32, flags: marrow.COMBAT_FLAG_PLAIN_ENTITY,
+        })
+        on_combat_damage()
+        if claim_state() is .Some(l7) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l7.value)
+            assert sl[0u64].frames.len() == 1u64 && !sl[0u64].frames[0u64].has_photo
+            marrow.state_release<std.Box<LiveState>>(move l7)
+        }
+        // Hit 2 on frame -> breaks frame.
+        on_combat_damage()
+        // Hit 1 on stand (1.0 dmg * 2.5 < 4.0) -> wobbles, stays; Hit 2 -> breaks.
+        marrow.sim_set_combat_info(sim, marrow.CombatEventInfo {
+            attacker_id: 1u64, target_id: seid.bits, weapon_hash: 0u64, damage_in: 1.0f32, flags: marrow.COMBAT_FLAG_PLAIN_ENTITY,
+        })
+        on_combat_damage()
+        if claim_state() is .Some(l8) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l8.value)
+            assert sl[0u64].frames.is_empty()
+            assert sl[0u64].stands.len() == 1u64 && sl[0u64].stands[0u64].damage > 0.0f32
+            marrow.state_release<std.Box<LiveState>>(move l8)
+        }
+        on_combat_damage()
+        if claim_state() is .Some(l9) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l9.value)
+            assert sl[0u64].stands.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move l9)
+        }
+
+        // 6. Lectern album page_count + open + page turn + take (GAP-EXP-07).
+        let sa_pages: Vec<AlbumPage> = Vec.new<AlbumPage>()
+        let spi: u64 = 0u64
+        while spi < 6u64 { sa_pages.push(AlbumPage.empty()); spi += 1u64 }
+        let smid: u32 = write_signed_album_meta(SignedAlbumData { title: "Trip", author: "Alice", pages: move sa_pages }, true)
+        match read_comp_bytes(smid, component.KEY_PAGE_COUNT) {
+            .Some(pc_raw) => assert component.decode_page_count_payload(pc_raw.view_of()) == .Some(3u16),
+            .None => assert false,
+        }
+        let ad: AlbumData = AlbumData.empty()
+        let amid: u32 = write_album_meta(0u32, ad)
+        assert amid != 0u32 && amid != META_INVALID
+        marrow.sim_set_lectern_book(sim, 0i32, 1i32, 64i32, 0i32, ids.album, amid, 0u32, 8u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 1i32, y: 64i32, z: 0i32,
+            block_hash: ids.mc_lectern,
+            ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        let pg_pkt: Vec<u8> = pkt_c2s_lectern_page(3u16)
+        marrow.sim_push_packet(sim, net_chan_main(), 1u32, pg_pkt.view_of())
+        on_net_c2s()
+        match marrow.WorldRead.lectern_get(0i32, 1i32, 64i32, 0i32) {
+            .Some(li) => assert li.page == 3u32 && li.page_count == 8u32 && li.redstone_signal > 1u32,
+            .None => assert false,
+        }
+        let tk_pkt: Vec<u8> = pkt_op(C2S_LECTERN_TAKE)
+        marrow.sim_push_packet(sim, net_chan_main(), 1u32, tk_pkt.view_of())
+        on_net_c2s()
+        let after_li: Option<marrow.LecternInfo> = marrow.WorldRead.lectern_get(0i32, 1i32, 64i32, 0i32)
+        assert match after_li { .None => true, .Some(v) => v.item_hash == 0u64 }
+
         on_shutdown()
     }
     marrow.sim_close(move sim)

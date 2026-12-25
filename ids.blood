@@ -194,6 +194,10 @@ pub struct IdTable {
     pub mc_debug_stick: u64
     /// `minecraft:lectern`
     pub mc_lectern: u64
+    /// `minecraft:item_frame`
+    pub mc_item_frame: u64
+    /// `minecraft:glow_item_frame`
+    pub mc_glow_item_frame: u64
     /// `minecraft:red_stained_glass_pane`
     pub mc_red_pane: u64
     /// `minecraft:green_stained_glass_pane`
@@ -244,6 +248,8 @@ pub fn IdTable.new() -> IdTable {
         mc_tinted_glass: content.id_hash_full("minecraft:tinted_glass"),
         mc_debug_stick: content.id_hash_full("minecraft:debug_stick"),
         mc_lectern: content.id_hash_full("minecraft:lectern"),
+        mc_item_frame: content.id_hash_full("minecraft:item_frame"),
+        mc_glow_item_frame: content.id_hash_full("minecraft:glow_item_frame"),
         mc_red_pane: content.id_hash_full("minecraft:red_stained_glass_pane"),
         mc_green_pane: content.id_hash_full("minecraft:green_stained_glass_pane"),
         mc_blue_pane: content.id_hash_full("minecraft:blue_stained_glass_pane"),

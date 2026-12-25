@@ -10,7 +10,7 @@ namespace exposure
 // - `on_frame_begin`: viewfinder FOV scale, hand hide, block-outline hide, and camera-holding arm pose
 
 /// Maximum cached 3D photograph GPU `(mesh_id, tex_id)` entries.
-pub const PHOTO_TEX_CACHE_CAP: u64 = 32u64
+pub const PHOTO_TEX_CACHE_CAP: u64 = 64u64
 
 /// One cached 3D photograph quad mesh + uploaded RGBA8 texture.
 @derive(Copy, Eq)
@@ -41,14 +41,48 @@ pub struct ExposureRenderCache {
     pub stand_mesh: u32
     /// Camera stand texture (`camera_stand.png`).
     pub stand_tex: u32
+    /// Uploaded regular photograph paper border texture (for held / item-frame canvases).
+    pub paper_tex: u32
+    /// Uploaded aged photograph paper border texture (for held / item-frame canvases).
+    pub aged_paper_tex: u32
+    /// True if paper border upload was attempted.
+    pub paper_attempted: bool
     /// True if static mesh upload was already attempted and failed.
     pub static_failed: bool
-    /// LRU cache of uploaded 3D photograph textures + unit quads.
+    /// LRU cache of uploaded photograph textures + unit quads (shared by 3D frames, 2D UI, tooltips, held/item-frame canvases).
     pub photos: Vec<CachedPhotoGpu>
     /// Monotonic LRU stamp.
     pub stamp: u64
-    /// True if viewfinder camera overrides (FOV/hand/outline) are currently applied.
+    /// True if viewfinder camera overrides (FOV/hand/outline/sens/detached) are currently applied.
     pub vf_overrides_applied: bool
+    /// True if a detached camera override is currently active.
+    pub detached_applied: bool
+    /// True if a temporary lightmap brightness override is currently active.
+    pub lightmap_applied: bool
+    /// Last applied `InputWrite.set_player_input_capture` mask.
+    pub last_input_cap: u32
+    /// Last applied `Ui.set_hud_suppress` mask.
+    pub last_hud_suppress: u32
+    /// Last observed in-world flag (for world-swap auto-clear rebinding).
+    pub was_in_world: bool
+    /// Last observed client dimension ID.
+    pub last_dim: i32
+    /// Last observed `camera_state_respawn_seq`.
+    pub last_respawn_seq: u16
+    /// True when client-side potion tints, held canvas, and item-frame canvases need rebinding.
+    pub world_bindings_dirty: bool
+    /// True once potion color overrides were synced in the current world.
+    pub potion_colors_synced: bool
+    /// Last synced value of `cfg.different_developing_potion_colors`.
+    pub potion_colors_applied: bool
+    /// Last bound main-hand canvas `(tex_id, frame_tex_id, mode, stack_count)`.
+    pub last_held_main: (u32, u32, u8, u8)
+    /// Last bound off-hand canvas `(tex_id, frame_tex_id, mode, stack_count)`.
+    pub last_held_off: (u32, u32, u8, u8)
+    /// Currently bound vanilla `ItemFrame` `(item_hash, meta_id, tex_id)` entries (max 64).
+    pub bound_item_frames: Vec<(u64, u32, u32)>
+    /// Frame counter for throttling nearby vanilla `ItemFrame` scans.
+    pub frame_scan_ctr: u32
     /// Pending exposure IDs requested from server (deduped so we do not spam `C2S_EXPOSURE_REQUEST`).
     pub requested_ids: Vec<str>
 }
@@ -62,10 +96,27 @@ pub fn ExposureRenderCache.new() -> ExposureRenderCache {
         glass_frame_tex: 0u32,
         stand_mesh: 0u32,
         stand_tex: 0u32,
+        paper_tex: 0u32,
+        aged_paper_tex: 0u32,
+        paper_attempted: false,
         static_failed: false,
         photos: Vec.new<CachedPhotoGpu>(),
         stamp: 0u64,
         vf_overrides_applied: false,
+        detached_applied: false,
+        lightmap_applied: false,
+        last_input_cap: 0u32,
+        last_hud_suppress: 0u32,
+        was_in_world: false,
+        last_dim: 0i32,
+        last_respawn_seq: 0u16,
+        world_bindings_dirty: true,
+        potion_colors_synced: false,
+        potion_colors_applied: false,
+        last_held_main: (0u32, 0u32, 0u8, 0u8),
+        last_held_off: (0u32, 0u32, 0u8, 0u8),
+        bound_item_frames: Vec.new<(u64, u32, u32)>(),
+        frame_scan_ctr: 0u32,
         requested_ids: Vec.new<str>(),
     }
 }
@@ -84,6 +135,19 @@ pub fn render_clear_photo_cache(mut c: ExposureRenderCache) needs { marrow.Gpu }
     }
     c.photos.clear()
     c.requested_ids.clear()
+    if !c.bound_item_frames.is_empty() {
+        let _: bool = marrow.Gpu.set_item_frame_canvas(0u64, 0u32, 0u32, 0u32, 0u32)
+        c.bound_item_frames.clear()
+    }
+    if c.last_held_main.2 != 0u8 {
+        let _: bool = marrow.Gpu.set_held_canvas(marrow.HELD_CANVAS_HAND_MAIN, 0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1.0f32, 1u8)
+        c.last_held_main = (0u32, 0u32, 0u8, 0u8)
+    }
+    if c.last_held_off.2 != 0u8 {
+        let _: bool = marrow.Gpu.set_held_canvas(marrow.HELD_CANVAS_HAND_OFF, 0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1.0f32, 1u8)
+        c.last_held_off = (0u32, 0u32, 0u8, 0u8)
+    }
+    c.world_bindings_dirty = true
 }
 
 /// Invalidates cached GPU entries matching `exposure_id`.
@@ -93,7 +157,11 @@ pub fn render_invalidate_exposure(mut c: ExposureRenderCache, exposure_id: str) 
     while i < c.photos.len() {
         if (c.photos[i].key & 0xFFFF_FFFF_FFFF_FFF0u64) == base {
             if c.photos[i].mesh_id != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.photos[i].mesh_id) }
-            if c.photos[i].tex_id != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.photos[i].tex_id) }
+            if c.photos[i].tex_id != 0u32 {
+                let dt: u32 = c.photos[i].tex_id
+                unbind_item_frames_for_tex(mut c, dt)
+                let _: bool = marrow.Gpu.tex_destroy(dt)
+            }
             let _old: Option<CachedPhotoGpu> = try { .Some(c.photos.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
         } else {
             i += 1u64
@@ -110,12 +178,24 @@ pub fn render_destroy_all(mut c: ExposureRenderCache) needs { marrow.Gpu } {
     if c.glass_frame_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.glass_frame_tex); c.glass_frame_tex = 0u32 }
     if c.stand_mesh != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.stand_mesh); c.stand_mesh = 0u32 }
     if c.stand_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.stand_tex); c.stand_tex = 0u32 }
+    if c.paper_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.paper_tex); c.paper_tex = 0u32 }
+    if c.aged_paper_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.aged_paper_tex); c.aged_paper_tex = 0u32 }
+    c.paper_attempted = false
     c.static_failed = false
     if c.vf_overrides_applied {
         marrow.Gpu.set_fov(1.0f32)
         let _: bool = marrow.Gpu.set_hand_hidden(false)
         let _: bool = marrow.Gpu.set_block_outline_hidden(false)
+        let _: bool = marrow.Gpu.set_look_sensitivity_scale(1.0f32)
         c.vf_overrides_applied = false
+    }
+    if c.detached_applied {
+        let _: bool = marrow.Gpu.set_detached_camera(marrow.detached_camera_spec_empty())
+        c.detached_applied = false
+    }
+    if c.lightmap_applied {
+        let _: bool = marrow.Gpu.set_lightmap_brightness(marrow.LIGHTMAP_BRIGHTNESS_INHERIT)
+        c.lightmap_applied = false
     }
 }
 
@@ -327,27 +407,106 @@ pub fn photo_frame_center(f: PhotoFrameRecord) -> (f64, f64, f64) {
     else { (bx + 0.5f64, by, bz + 0.5f64) }
 }
 
-priv fn ensure_photo_mesh(
+/// Computes the synced 6-way thin bounding box for a `1x1`/`2x2`/`3x3` photograph frame,
+/// relative to its anchor entity position `photo_frame_center(f)`.
+@budget(max_heap_allocs: 0)
+pub fn photo_frame_rel_aabb(facing: u8, size: u8) -> (f64, f64, f64, f64, f64, f64) {
+    let half: f64 = (size.to_u32() + 1u32).to_f64() * 0.5f64
+    let t0: f64 = -0.5f64
+    let t1: f64 = -0.375f64
+    if facing == DIR_SOUTH { (-half, -half, t0, half, half, t1) }
+    else if facing == DIR_NORTH { (-half, -half, -t1, half, half, -t0) }
+    else if facing == DIR_EAST { (t0, -half, -half, t1, half, half) }
+    else if facing == DIR_WEST { (-t1, -half, -half, -t0, half, half) }
+    else if facing == DIR_UP { (-half, t0, -half, half, t1, half) }
+    else { (-half, -t1, -half, half, -t0, half) }
+}
+
+/// Computes the `CachedPhotoGpu` lookup key for `(frame, aged, negative, censored)`.
+@budget(max_heap_allocs: 0)
+pub fn photo_cache_key(frame: Frame, aged: bool, negative: bool, censored: bool) -> u64 {
+    let is_tex: bool = frame_is_texture(frame)
+    (std.hash.xxh64(frame.identifier, 0u64) & 0xFFFF_FFFF_FFFF_FFF0u64)
+        | (if aged { 1u64 } else { 0u64 })
+        | (if censored { 2u64 } else { 0u64 })
+        | (if is_tex { 4u64 } else { 0u64 })
+        | (if negative { 8u64 } else { 0u64 })
+}
+
+/// Read-only lookup of an already-uploaded photograph `tex_id` (`0` if not cached yet).
+@budget(max_heap_allocs: 0)
+pub fn lookup_photo_tex(c: ExposureRenderCache, frame: Frame, aged: bool, negative: bool, censored: bool) -> u32 {
+    if frame.identifier.is_empty() { return 0u32 }
+    let key: u64 = photo_cache_key(frame, aged, negative, censored)
+    let i: u64 = 0u64
+    while i < c.photos.len() {
+        if c.photos[i].key == key {
+            return if c.photos[i].failed { 0u32 } else { c.photos[i].tex_id }
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Returns `true` if `frame` is a photograph authored by another player that should be censored.
+@budget(max_heap_allocs: 0)
+pub fn should_censor_frame(cfg: ExposureConfig, frame: Frame, local_uuid_hi: u64, local_uuid_lo: u64) -> bool {
+    let is_other: bool = (frame.photographer_uuid_hi != 0u64 || frame.photographer_uuid_lo != 0u64)
+        && (local_uuid_hi != 0u64 || local_uuid_lo != 0u64)
+        && (frame.photographer_uuid_hi != local_uuid_hi || frame.photographer_uuid_lo != local_uuid_lo)
+    let is_proj: bool = (frame.flags & FRAME_FLAG_PROJECTED) != 0u16
+    is_other && (cfg.censor_all_by_others || (cfg.censor_projected_by_others && is_proj))
+}
+
+priv fn unbind_item_frames_for_tex(mut c: ExposureRenderCache, dead_tid: u32) needs { marrow.Gpu } {
+    if dead_tid == 0u32 { return }
+    let i: u64 = 0u64
+    while i < c.bound_item_frames.len() {
+        if c.bound_item_frames[i].2 == dead_tid {
+            let (ih, mid, _): (u64, u32, u32) = c.bound_item_frames[i]
+            let _: bool = marrow.Gpu.set_item_frame_canvas(ih, mid, 0u32, 0u32, 0u32)
+            let _rm: Option<(u64, u32, u32)> = try { .Some(c.bound_item_frames.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+        } else {
+            i += 1u64
+        }
+    }
+    if c.last_held_main.0 == dead_tid { c.last_held_main = (0u32, 0u32, 0u8, 0u8) }
+    if c.last_held_off.0 == dead_tid { c.last_held_off = (0u32, 0u32, 0u8, 0u8) }
+}
+
+/// Uploads the regular and aged photograph paper border textures once (for held and item-frame canvases).
+pub fn ensure_paper_textures(mut c: ExposureRenderCache) needs { marrow.Assets, marrow.Gpu } {
+    if c.paper_attempted { return }
+    c.paper_attempted = true
+    if load_asset_png("assets/exposure/textures/photograph/photograph.png") is .Some(im) {
+        c.paper_tex = marrow.Gpu.texture_upload_rgba8(im.width, im.height, im.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    }
+    if load_asset_png("assets/exposure/textures/photograph/aged_photograph.png") is .Some(im2) {
+        c.aged_paper_tex = marrow.Gpu.texture_upload_rgba8(im2.width, im2.height, im2.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    }
+}
+
+/// Ensures `(mesh_id, tex_id)` are uploaded for `frame` (shared by 3D frames, 2D `Ui.draw_gpu_tex`,
+/// `TOOLTIP_CMD_BLIT_GPU_TEX`, `set_held_canvas`, and `set_item_frame_canvas`).
+pub fn ensure_photo_gpu(
     mut c: ExposureRenderCache,
     frame: Frame,
     aged: bool,
+    negative: bool,
     censored: bool,
     reg: ExposureRegistries,
     exposures: Map<str, ExposureData>,
     mut to_request: Vec<str>,
-) -> u32 needs { marrow.Assets, marrow.Gpu } {
-    if frame.identifier.is_empty() { return 0u32 }
+) -> (u32, u32) needs { marrow.Assets, marrow.Gpu } {
+    if frame.identifier.is_empty() { return (0u32, 0u32) }
     let is_tex: bool = frame_is_texture(frame)
-    let key: u64 = (std.hash.xxh64(frame.identifier, 0u64) & 0xFFFF_FFFF_FFFF_FFF0u64)
-        | (if aged { 1u64 } else { 0u64 })
-        | (if censored { 2u64 } else { 0u64 })
-        | (if is_tex { 4u64 } else { 0u64 })
+    let key: u64 = photo_cache_key(frame, aged, negative, censored)
     c.stamp += 1u64
     let i: u64 = 0u64
     while i < c.photos.len() {
         if c.photos[i].key == key {
             c.photos[i].last_used = c.stamp
-            return if c.photos[i].failed { 0u32 } else { c.photos[i].mesh_id }
+            return if c.photos[i].failed { (0u32, 0u32) } else { (c.photos[i].mesh_id, c.photos[i].tex_id) }
         }
         i += 1u64
     }
@@ -357,16 +516,17 @@ priv fn ensure_photo_mesh(
             .Some(ap) => match load_asset_png(ap) {
                 .Some(im) => {
                     let px: Vec<u8> = im.pixels.slice(0u64, im.pixels.len())
-                    if aged {
+                    if aged || negative {
                         let n: u64 = px.len() / 4u64
                         let k: u64 = 0u64
                         while k < n {
                             let o: u64 = k * 4u64
                             let a0: u32 = (px[o + 3u64].to_u32() << 24u32) | (px[o].to_u32() << 16u32) | (px[o + 1u64].to_u32() << 8u32) | px[o + 2u64].to_u32()
-                            let ac: u32 = pixel_aged(a0)
+                            let ac: u32 = if negative { pixel_negative_film(a0) } else { pixel_aged(a0) }
                             px[o] = ((ac >> 16u32) & 0xFFu32).to_u8()
                             px[o + 1u64] = ((ac >> 8u32) & 0xFFu32).to_u8()
                             px[o + 2u64] = (ac & 0xFFu32).to_u8()
+                            px[o + 3u64] = ((ac >> 24u32) & 0xFFu32).to_u8()
                             k += 1u64
                         }
                     }
@@ -380,7 +540,7 @@ priv fn ensure_photo_mesh(
         match exposures.get_view(frame.identifier) {
             .Some(ed) => {
                 let pi: u64 = find_palette_index(reg, ed.palette_id)
-                let lk: ExportLook = if aged { .Aged } else { .Regular }
+                let lk: ExportLook = if negative { .NegativeFilm } else if aged { .Aged } else { .Regular }
                 match paletted_to_rgba8(ed, reg.palettes[pi].colors.view_of(), lk, censored) {
                     .Some(rgba) => .Some((ed.width, ed.height, move rgba)),
                     .None => .None,
@@ -391,7 +551,7 @@ priv fn ensure_photo_mesh(
                     c.requested_ids.push(frame.identifier.clone())
                     to_request.push(frame.identifier.clone())
                 }
-                return 0u32
+                return (0u32, 0u32)
             },
         }
     }
@@ -404,20 +564,24 @@ priv fn ensure_photo_mesh(
             if c.photos[j].last_used < c.photos[lru_i].last_used { lru_i = j }
             j += 1u64
         }
+        let dead_tid: u32 = c.photos[lru_i].tex_id
         if c.photos[lru_i].mesh_id != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.photos[lru_i].mesh_id) }
-        if c.photos[lru_i].tex_id != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.photos[lru_i].tex_id) }
+        if dead_tid != 0u32 {
+            unbind_item_frames_for_tex(mut c, dead_tid)
+            let _: bool = marrow.Gpu.tex_destroy(dead_tid)
+        }
         let _old: Option<CachedPhotoGpu> = try { .Some(c.photos.swap_remove(lru_i)?) } catch { std.NotFound { .. } => .None }
     }
 
     let .Some((w, h, rgba)) = img_opt else {
         c.photos.push(CachedPhotoGpu { key: key, mesh_id: 0u32, tex_id: 0u32, last_used: c.stamp, failed: true })
-        return 0u32
+        return (0u32, 0u32)
     }
     let vb: mesh.Vertex32Builder = build_unit_photo_quad()
     let (mid, tid): (u32, u32) = upload_mesh_and_tex("exposure:mesh/photo_$key", vb, w, h, rgba.view_of())
-    let failed: bool = mid == 0u32
+    let failed: bool = mid == 0u32 || tid == 0u32
     c.photos.push(CachedPhotoGpu { key: key, mesh_id: mid, tex_id: tid, last_used: c.stamp, failed: failed })
-    mid
+    (mid, tid)
 }
 
 /// Renders all visible `PhotoFrameRecord`s and `CameraStandRecord`s in `on_world_render_instanced`.
@@ -431,6 +595,7 @@ pub fn render_world_entities(
     exposures: Map<str, ExposureData>,
     local_uuid_hi: u64,
     local_uuid_lo: u64,
+    hide_stand_uid: u64,
 ) -> Vec<str> needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
     let to_req: Vec<str> = Vec.new<str>()
     if frames.is_empty() && stands.is_empty() { return to_req }
@@ -478,11 +643,8 @@ pub fn render_world_entities(
 
                 // Draw mounted photograph quad.
                 if f.has_photo {
-                    let is_other: bool = (f.photo.frame.photographer_uuid_hi != 0u64 || f.photo.frame.photographer_uuid_lo != 0u64)
-                        && (f.photo.frame.photographer_uuid_hi != local_uuid_hi || f.photo.frame.photographer_uuid_lo != local_uuid_lo)
-                    let is_proj: bool = (f.photo.frame.flags & FRAME_FLAG_PROJECTED) != 0u16
-                    let censor: bool = is_other && (cfg.censor_all_by_others || (cfg.censor_projected_by_others && is_proj))
-                    let pm: u32 = ensure_photo_mesh(mut c, f.photo.frame, f.photo_aged, censor, reg, exposures, mut to_req)
+                    let censor: bool = should_censor_frame(cfg, f.photo.frame, local_uuid_hi, local_uuid_lo)
+                    let (pm, _): (u32, u32) = ensure_photo_gpu(mut c, f.photo.frame, f.photo_aged, false, censor, reg, exposures, mut to_req)
                     if pm != 0u32 {
                         let (nx, ny, nz): (i32, i32, i32) = dir_normal(f.facing)
                         let z_off: f64 = -0.465f64 + (cfg.photo_frame_image_offset.to_f64() * 0.01f64)
@@ -533,7 +695,7 @@ pub fn render_world_entities(
                     }]
                     marrow.Gpu.mesh_draw_instanced(c.stand_mesh, inst)
                 }
-                if !stack_is_empty(s.camera) {
+                if !stack_is_empty(s.camera) && s.uid != hide_stand_uid {
                     let pq: [f32; 4] = quat_axis_deg(1.0f32, 0.0f32, 0.0f32, s.pitch)
                     let cq: [f32; 4] = quat_mul(quat_axis_deg(0.0f32, 1.0f32, 0.0f32, 180.0f32 - s.yaw), pq)
                     cam_items.push(marrow.WorldItemInstance {
@@ -572,4 +734,179 @@ pub fn submit_filter_post_pass(params: FilterParams, bw_mix: f32) needs { marrow
         return
     }
     let _: u32 = marrow.Gpu.post_pass(100i32, 0u8, false, FILTER_FRAG_SPV, push)
+}
+
+priv fn resolve_held_canvas_spec(
+    mut c: ExposureRenderCache,
+    ids: IdTable,
+    cfg: ExposureConfig,
+    reg: ExposureRegistries,
+    exposures: Map<str, ExposureData>,
+    stack: StoredStack,
+    is_main: bool,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+    mut to_req: Vec<str>,
+) -> (u32, u32, u8, u8) needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
+    if stack_is_empty(stack) || stack.meta_id == 0u32 || stack.meta_id == META_INVALID {
+        return (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8)
+    }
+    if is_photograph(ids, stack.item_hash) {
+        let pd: PhotographData = read_photo_data(stack.meta_id)
+        if pd.frame.identifier.is_empty() { return (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8) }
+        let aged: bool = stack.item_hash == ids.aged_photograph
+        let censor: bool = should_censor_frame(cfg, pd.frame, local_uuid_hi, local_uuid_lo)
+        let (_, tid): (u32, u32) = ensure_photo_gpu(mut c, pd.frame, aged, false, censor, reg, exposures, mut to_req)
+        if tid == 0u32 { return (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8) }
+        ensure_paper_textures(mut c)
+        let ftid: u32 = if aged { c.aged_paper_tex } else { c.paper_tex }
+        let mode: u8 = if is_main { marrow.HELD_CANVAS_MODE_TWO_HANDED } else { marrow.HELD_CANVAS_MODE_ONE_HANDED }
+        return (tid, ftid, mode, 1u8)
+    }
+    if stack.item_hash == ids.stacked_photographs {
+        let sd: StackedPhotosData = read_stacked_data(stack.meta_id)
+        if sd.items.is_empty() { return (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8) }
+        let top_i: u64 = sd.items.len() - 1u64
+        let top_f: Frame = frame_clone(sd.items[top_i].photo.frame)
+        let aged: bool = sd.items[top_i].aged
+        if top_f.identifier.is_empty() { return (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8) }
+        let censor: bool = should_censor_frame(cfg, top_f, local_uuid_hi, local_uuid_lo)
+        let (_, tid): (u32, u32) = ensure_photo_gpu(mut c, top_f, aged, false, censor, reg, exposures, mut to_req)
+        if tid == 0u32 { return (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8) }
+        ensure_paper_textures(mut c)
+        let ftid: u32 = if aged { c.aged_paper_tex } else { c.paper_tex }
+        let sc: u8 = if sd.items.len() >= 3u64 { 3u8 } else { sd.items.len().to_u8() }
+        let mode: u8 = if is_main { marrow.HELD_CANVAS_MODE_TWO_HANDED } else { marrow.HELD_CANVAS_MODE_ONE_HANDED }
+        return (tid, ftid, mode, sc)
+    }
+    (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8)
+}
+
+priv fn bind_one_item_frame_photo(
+    mut c: ExposureRenderCache,
+    ids: IdTable,
+    cfg: ExposureConfig,
+    reg: ExposureRegistries,
+    exposures: Map<str, ExposureData>,
+    item_hash: u64,
+    meta_id: u32,
+    force: bool,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+    mut to_req: Vec<str>,
+) needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
+    if !is_photograph(ids, item_hash) || meta_id == 0u32 || meta_id == META_INVALID { return }
+    let pd: PhotographData = read_photo_data(meta_id)
+    if pd.frame.identifier.is_empty() { return }
+    let aged: bool = item_hash == ids.aged_photograph
+    let censor: bool = should_censor_frame(cfg, pd.frame, local_uuid_hi, local_uuid_lo)
+    let (_, tid): (u32, u32) = ensure_photo_gpu(mut c, pd.frame, aged, false, censor, reg, exposures, mut to_req)
+    if tid == 0u32 { return }
+    let i: u64 = 0u64
+    let found: Option<u64> = .None
+    while i < c.bound_item_frames.len() {
+        if c.bound_item_frames[i].0 == item_hash && c.bound_item_frames[i].1 == meta_id {
+            if !force && c.bound_item_frames[i].2 == tid { return }
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if found.is_none() && c.bound_item_frames.len() >= marrow.ITEM_FRAME_CANVAS_MAX_PER_SLOT.to_u64() {
+        return
+    }
+    ensure_paper_textures(mut c)
+    let ftid: u32 = if aged { c.aged_paper_tex } else { c.paper_tex }
+    if marrow.Gpu.set_item_frame_canvas(item_hash, meta_id, tid, ftid, 0u32) {
+        if found is .Some(fi) {
+            c.bound_item_frames[fi] = (item_hash, meta_id, tid)
+        } else {
+            c.bound_item_frames.push((item_hash, meta_id, tid))
+        }
+    }
+}
+
+/// Syncs first-person map-style held photograph canvases and optional vanilla `ItemFrame`/`GlowItemFrame`
+/// dynamic canvases while in-world. Returns `true` if the local player is currently holding a photograph.
+pub fn sync_held_and_frame_canvases(
+    mut c: ExposureRenderCache,
+    ids: IdTable,
+    cfg: ExposureConfig,
+    reg: ExposureRegistries,
+    exposures: Map<str, ExposureData>,
+    vf_active: bool,
+    local_pid: u32,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+    hints: [(u64, u32)],
+    force_frames: bool,
+    mut to_req: Vec<str>,
+) -> bool needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
+    let force: bool = c.world_bindings_dirty
+    let pid: u32 = if local_pid != 0u32 { local_pid } else { marrow.LOCAL_PLAYER_ID }
+    let sel: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
+    let main_s: StoredStack = if sel < 9u32 { stored_from_handle(marrow.WorldRead.player_slot_get(pid, sel.to_u16())) } else { StoredStack.empty() }
+    let off_s: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, SLOT_OFFHAND))
+
+    let want_main: (u32, u32, u8, u8) = if vf_active {
+        (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8)
+    } else {
+        resolve_held_canvas_spec(mut c, ids, cfg, reg, exposures, main_s, true, local_uuid_hi, local_uuid_lo, mut to_req)
+    }
+    let want_off: (u32, u32, u8, u8) = if vf_active {
+        (0u32, 0u32, marrow.HELD_CANVAS_MODE_OFF, 1u8)
+    } else {
+        resolve_held_canvas_spec(mut c, ids, cfg, reg, exposures, off_s, false, local_uuid_hi, local_uuid_lo, mut to_req)
+    }
+    if force || want_main != c.last_held_main {
+        if marrow.Gpu.set_held_canvas(marrow.HELD_CANVAS_HAND_MAIN, want_main.0, want_main.1, want_main.2, 0.85f32, want_main.3) {
+            c.last_held_main = want_main
+        }
+    }
+    if force || want_off != c.last_held_off {
+        if marrow.Gpu.set_held_canvas(marrow.HELD_CANVAS_HAND_OFF, want_off.0, want_off.1, want_off.2, 0.85f32, want_off.3) {
+            c.last_held_off = want_off
+        }
+    }
+
+    // Vanilla ItemFrame / GlowItemFrame photograph rendering (config-gated, matches upstream).
+    if cfg.photograph_renders_in_item_frame {
+        c.frame_scan_ctr += 1u32
+        if force || force_frames || (c.frame_scan_ctr % 10u32) == 0u32 {
+            // Also bind currently held photographs so placing one into an ItemFrame shows immediately with zero flicker.
+            if is_photograph(ids, main_s.item_hash) {
+                bind_one_item_frame_photo(mut c, ids, cfg, reg, exposures, main_s.item_hash, main_s.meta_id, force, local_uuid_hi, local_uuid_lo, mut to_req)
+            }
+            let hi: u64 = 0u64
+            while hi < hints.len() {
+                bind_one_item_frame_photo(mut c, ids, cfg, reg, exposures, hints[hi].0, hints[hi].1, force, local_uuid_hi, local_uuid_lo, mut to_req)
+                hi += 1u64
+            }
+            let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+            if std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z) {
+                let r: f64 = 32.0f64
+                let mn: marrow.Vec3d = marrow.Vec3d { x: cam.x - r, y: cam.y - r, z: cam.z - r }
+                let mx: marrow.Vec3d = marrow.Vec3d { x: cam.x + r, y: cam.y + r, z: cam.z + r }
+                let ents: [ai.EntityId; 128] = [ai.ENTITY_NULL; 128]
+                let n: u32 = marrow.WorldRead.entity_query_box(cam.dim, mn, mx, mut ents)
+                let ei: u64 = 0u64
+                while ei < n.to_u64() && ei < 128u64 {
+                    if marrow.WorldRead.entity_get(ents[ei]) is .Some(inf) {
+                        if inf.type_hash == ids.mc_item_frame || inf.type_hash == ids.mc_glow_item_frame {
+                            let fs: StoredStack = stored_from_handle(marrow.WorldRead.entity_item(ents[ei], 0u8))
+                            if is_photograph(ids, fs.item_hash) {
+                                bind_one_item_frame_photo(mut c, ids, cfg, reg, exposures, fs.item_hash, fs.meta_id, force, local_uuid_hi, local_uuid_lo, mut to_req)
+                            }
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+    } else if !c.bound_item_frames.is_empty() {
+        let _: bool = marrow.Gpu.set_item_frame_canvas(0u64, 0u32, 0u32, 0u32, 0u32)
+        c.bound_item_frames.clear()
+    }
+    c.world_bindings_dirty = false
+    want_main.2 != marrow.HELD_CANVAS_MODE_OFF || want_off.2 != marrow.HELD_CANVAS_MODE_OFF
 }

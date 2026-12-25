@@ -26,7 +26,7 @@ pub const TRANSFER_TIMEOUT_TICKS: u64 = 200u64
 /// Maximum C2S control packets accepted per player per 20-tick window.
 pub const RATE_LIMIT_MAIN_PER_SEC: u16 = 32u16
 /// Maximum C2S data chunks accepted per player per 20-tick window (`32 * 16 KiB = 512 KiB/s`).
-pub const RATE_LIMIT_DATA_PER_SEC: u16 = 32u16
+pub const RATE_LIMIT_DATA_PER_SEC: u16 = 64u16
 
 // C2S opcodes (`exposure:main`)
 /// Close current mod screen (refunds carried stack server-side).
@@ -61,6 +61,10 @@ pub const C2S_LECTERN_TAKE: u8 = 14u8
 pub const C2S_OPEN_CAMERA_ATT: u8 = 15u8
 /// Remove/break a `PhotographFrame` or `CameraStand`? (Reserved; server handles via `EntityInteract`/`CombatDamage`.)
 pub const C2S_STAND_REMOVE_CAMERA: u8 = 16u8
+/// C2S: update lectern album 2-page spread index (`[op, page: u16]`).
+pub const C2S_LECTERN_PAGE: u8 = 17u8
+/// C2S: report client `Files.write_export` result (`[op, rc: i32, rel_path: str]`).
+pub const C2S_EXPORT_STATUS: u8 = 18u8
 
 // Camera setting `kind` values for `C2S_CAMERA_SETTING`
 /// Shutter speed index (`0..10`).
@@ -119,6 +123,18 @@ pub const S2C_CLOSE_SCREEN: u8 = 12u8
 pub const S2C_SHUTTER_OPENED: u8 = 13u8
 /// Notify client that an `ExposureData` ID changed (invalidate GPU texture cache).
 pub const S2C_EXPOSURE_CHANGED: u8 = 14u8
+/// S2C: request client pre-HUD world framebuffer capture (`Gpu.capture_world_request`).
+pub const S2C_CAPTURE_REQUEST: u8 = 15u8
+/// S2C: queue client PNG export of an `ExposureData` to `exports/exposure/`.
+pub const S2C_EXPORT_EXPOSURE: u8 = 16u8
+/// S2C: queue client JSON/PNG export of a color palette to `exports/exposure/`.
+pub const S2C_EXPORT_PALETTE: u8 = 17u8
+/// S2C: cancel all pending client exports.
+pub const S2C_EXPORT_STOP: u8 = 18u8
+/// S2C: send local player's entity ID and UUID on join (for held-canvas and censor checks).
+pub const S2C_CLIENT_HELLO: u8 = 19u8
+/// S2C: advertise a photograph `(item_hash, meta_id)` placed in a nearby vanilla `ItemFrame`.
+pub const S2C_ITEM_FRAME_HINT: u8 = 20u8
 
 /// Per-player sliding-window rate-limit bucket.
 @derive(Copy, Eq)
@@ -168,12 +184,64 @@ pub struct ExpectedUpload {
     pub exp_type: ExposureType
     /// True if triggered by `InterplanarProjector` (consumes projector & triggers `piercing_gaze`).
     pub is_projection: bool
-    /// True if triggered by `/exposure load` (gives a printed photograph item on completion).
+    /// True if triggered by a live pre-HUD world framebuffer capture.
+    pub is_live_capture: bool
+    /// True if completion should give a printed photograph item (`/exposure load` or `/exposure expose`).
     pub give_photograph: bool
-    /// Camera slot (`0..=40`) if from in-hand camera projection (`0xFFFF` otherwise).
+    /// Camera slot (`0..=40`) if from in-hand camera (`0xFFFF` otherwise).
     pub camera_slot: u16
+    /// Target `CameraStandRecord.uid` if captured from a mounted stand (`0` otherwise).
+    pub stand_uid: u64
+    /// Pre-sampled `FRAME_FLAG_*` bits (flash, selfie, on_stand, in_end).
+    pub frame_flags: u16
+    /// Chromatic separation channel (for B&W RGB-filtered shots and `expose_rgb`).
+    pub color_channel: ColorChannel
+    /// True when an R/G/B filter was attached (for `splitting_the_photon`).
+    pub filter_is_rgb: bool
+    /// Capture dimension and block position.
+    pub dim: i32
+    /// Capture block X.
+    pub pos_x: i32
+    /// Capture block Y.
+    pub pos_y: i32
+    /// Capture block Z.
+    pub pos_z: i32
+    /// Focal length in mm at shutter release.
+    pub focal_length: u16
+    /// Shutter speed index at release.
+    pub shutter_idx: u8
+    /// Ambient light level at release.
+    pub light_level: u8
+    /// World day time at release (`0..24000`).
+    pub day_time: u32
+    /// Entities detected inside the view cone at shutter release (up to 10).
+    pub entities: Vec<EntityInFrame>
+    /// True if an Enderman was centered in the view cone (fires `TRIG_ENDERMAN_EYES`).
+    pub saw_enderman_eyes: bool
     /// Expiry server tick.
     pub expire_tick: u64
+}
+
+/// Builds a minimal `ExpectedUpload` (for `/exposure load`, projection, or tests).
+pub fn expected_upload_simple(
+    player_id: u32,
+    exposure_id: str,
+    exp_type: ExposureType,
+    is_projection: bool,
+    give_photograph: bool,
+    camera_slot: u16,
+    expire_tick: u64,
+) -> ExpectedUpload {
+    ExpectedUpload {
+        player_id, exposure_id: exposure_id.clone(), exp_type, is_projection,
+        is_live_capture: false, give_photograph, camera_slot, stand_uid: 0u64,
+        frame_flags: 0u16, color_channel: .None, filter_is_rgb: false,
+        dim: 0i32, pos_x: 0i32, pos_y: 0i32, pos_z: 0i32,
+        focal_length: 18u16, shutter_idx: SHUTTER_SPEED_DEFAULT_IDX,
+        light_level: 15u8, day_time: 6000u32,
+        entities: Vec.new<EntityInFrame>(), saw_enderman_eyes: false,
+        expire_tick,
+    }
 }
 
 /// One in-flight chunked `ExposureData` reassembly buffer.
@@ -414,5 +482,40 @@ pub fn pkt_c2s_project_failed(exposure_id: str, error_code: str) -> Vec<u8> {
     b.push_byte(C2S_PROJECT_FAILED)
     wr_str(mut b, exposure_id, MAX_EXPOSURE_ID_BYTES)
     wr_str(mut b, error_code, 64u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a `C2S_STAND_TURN` packet carrying absolute stand `(yaw, pitch)` in degrees.
+pub fn pkt_c2s_stand_turn(yaw: f32, pitch: f32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64)
+    b.push_byte(C2S_STAND_TURN)
+    wr_f32(mut b, yaw)
+    wr_f32(mut b, pitch)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a `C2S_LECTERN_PAGE` packet carrying the 0-based 2-page spread index.
+pub fn pkt_c2s_lectern_page(page: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte(C2S_LECTERN_PAGE)
+    b.push_u16_le(page)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a `C2S_EXPORT_STATUS` packet reporting a client `Files.write_export` result.
+pub fn pkt_c2s_export_status(rc: i32, rel_path: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + rel_path.len())
+    b.push_byte(C2S_EXPORT_STATUS)
+    wr_i32(mut b, rc)
+    wr_str(mut b, rel_path, 192u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds an `S2C_ITEM_FRAME_HINT` packet advertising a photograph stack placed in a vanilla item frame.
+pub fn pkt_s2c_item_frame_hint(item_hash: u64, meta_id: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13u64)
+    b.push_byte(S2C_ITEM_FRAME_HINT)
+    b.push_u64_le(item_hash)
+    b.push_u32_le(meta_id)
     std.bytes.Bytes.into_vec(move b)
 }

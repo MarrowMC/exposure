@@ -226,6 +226,58 @@ pub fn parse_export_look(s: str) -> Option<ExportLook> {
     else { .None }
 }
 
+/// Converts `ExportLook` to its wire byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn export_look_to_u8(lk: ExportLook) -> u8 {
+    match lk {
+        .Regular => 0u8,
+        .Aged => 1u8,
+        .Negative => 2u8,
+        .NegativeFilm => 3u8,
+    }
+}
+
+/// Decodes `ExportLook` from a wire byte (defaults to `.Regular`).
+@budget(max_heap_allocs: 0)
+pub fn export_look_from_u8(v: u8) -> ExportLook {
+    if v == 1u8 { .Aged }
+    else if v == 2u8 { .Negative }
+    else if v == 3u8 { .NegativeFilm }
+    else { .Regular }
+}
+
+/// Returns the filename suffix for non-regular `ExportLook` exports.
+@budget(max_heap_allocs: 0)
+pub fn export_look_suffix(lk: ExportLook) -> str {
+    match lk {
+        .Regular => "",
+        .Aged => "_aged",
+        .Negative => "_negative",
+        .NegativeFilm => "_negative_film",
+    }
+}
+
+/// Maps a red/green/blue stained glass pane filter to its chromatic `ColorChannel`.
+@budget(max_heap_allocs: 0)
+pub fn color_channel_for_filter_item(ids: IdTable, item_hash: u64) -> ColorChannel {
+    if item_hash == ids.mc_red_pane { .Red }
+    else if item_hash == ids.mc_green_pane { .Green }
+    else if item_hash == ids.mc_blue_pane { .Blue }
+    else { .None }
+}
+
+/// Computes the temporary `Gpu.set_lightmap_brightness` boost for slow shutter / high-sensitivity / flash
+/// (`LIGHTMAP_BRIGHTNESS_INHERIT` when no boost is needed; never mutates `options.gamma`).
+@budget(max_heap_allocs: 0)
+pub fn capture_lightmap_brightness(shutter_idx: u8, sensitivity: f32, flash: bool) -> f32 {
+    let stops: f32 = shutter_stops(shutter_idx) + sensitivity + (if flash { 1.0f32 } else { 0.0f32 })
+    if !std.f32.is_finite(stops) || stops <= 0.25f32 {
+        return marrow.LIGHTMAP_BRIGHTNESS_INHERIT
+    }
+    let b: f32 = 0.6f32 + stops * 0.55f32
+    if b > 4.0f32 { 4.0f32 } else { b }
+}
+
 /// Number of built-in `CameraItem` shutter speeds (`1/500` through `1"`).
 pub const SHUTTER_SPEED_COUNT: u8 = 10u8
 /// Default shutter speed index (`3` = `"1/60"`).
@@ -647,4 +699,16 @@ priv fn json_extract_u64(txt: str, key: str) -> Option<u64> {
         std.Malformed { .. } => .None,
         std.Overflow { .. } => .None,
     }
+}
+
+/// Converts `ColorChannel` to its wire byte (`0..=3`).
+@budget(max_heap_allocs: 0)
+pub fn color_channel_to_u8(ch: ColorChannel) -> u8 {
+    match ch { .None => 0u8, .Red => 1u8, .Green => 2u8, .Blue => 3u8 }
+}
+
+/// Decodes `ColorChannel` from a wire byte (defaults to `.None`).
+@budget(max_heap_allocs: 0)
+pub fn color_channel_from_u8(v: u8) -> ColorChannel {
+    if v == 1u8 { .Red } else if v == 2u8 { .Green } else if v == 3u8 { .Blue } else { .None }
 }

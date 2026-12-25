@@ -564,6 +564,9 @@ pub fn palettize_floyd_steinberg(w: u32, h: u32, rgba: [u8], palette: [u32]) -> 
     let row_len: u64 = (wu + 2u64) * 3u64
     let cur_err: Vec<i32> = Vec.filled<i32>(row_len, 0i32)
     let nxt_err: Vec<i32> = Vec.filled<i32>(row_len, 0i32)
+    // Exact 24-bit RGB direct-mapped cache: high 24 bits = RGB, low 8 bits = palette idx (0xFFFF_FFFF = empty).
+    let cache_keys: Vec<u32> = Vec.filled<u32>(4096u64, 0xFFFF_FFFFu32)
+    let cache_vals: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let y: u64 = 0u64
     while y < hu {
         let x: u64 = 0u64
@@ -577,7 +580,16 @@ pub fn palettize_floyd_steinberg(w: u32, h: u32, rgba: [u8], palette: [u32]) -> 
                 let or_: i32 = clamp_u8_i32(rgba[o].to_i32() + (cur_err[ei] / 16i32)).to_i32()
                 let og: i32 = clamp_u8_i32(rgba[o + 1u64].to_i32() + (cur_err[ei + 1u64] / 16i32)).to_i32()
                 let ob: i32 = clamp_u8_i32(rgba[o + 2u64].to_i32() + (cur_err[ei + 2u64] / 16i32)).to_i32()
-                let idx: u8 = palette_nearest_index(palette, or_.to_u8(), og.to_u8(), ob.to_u8())
+                let rgb_key: u32 = (or_.to_u32() << 16u32) | (og.to_u32() << 8u32) | ob.to_u32()
+                let slot: u64 = (((rgb_key ^ (rgb_key >> 12u32)).to_u64() * 2654435761u64) >> 20u64) & 4095u64
+                let idx: u8 = if cache_keys[slot] == rgb_key {
+                    cache_vals[slot]
+                } else {
+                    let found: u8 = palette_nearest_index(palette, or_.to_u8(), og.to_u8(), ob.to_u8())
+                    cache_keys[slot] = rgb_key
+                    cache_vals[slot] = found
+                    found
+                }
                 out[pi] = idx
                 let nc: u32 = palette_color_at(palette, idx)
                 let er: i32 = or_ - ((nc >> 16u32) & 0xFFu32).to_i32()
@@ -855,4 +867,120 @@ pub fn rle_decode_exact(src: [u8], expected_len: u64) -> Option<Vec<u8>> {
         return .None
     }
     .Some(move out)
+}
+
+/// Center-crops `frac` (`0.1..=1.0`) of the centered square of a top-down RGBA8 frame,
+/// resizes to `dst_size x dst_size` (box-averaged when downscaling), and forces alpha to `255`.
+pub fn crop_center_frac_and_resize_rgba8(
+    src_w: u32,
+    src_h: u32,
+    src: [u8],
+    frac: f32,
+    dst_size: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0u32 || src_h == 0u32 || dst_size == 0u32 || dst_size > MAX_EXPOSURE_DIM {
+        return .None
+    }
+    let sw: u64 = src_w.to_u64()
+    let sh: u64 = src_h.to_u64()
+    if src.len() < sw * sh * 4u64 { return .None }
+    let cf: f32 = if !std.f32.is_finite(frac) || frac >= 1.0f32 { 1.0f32 } else if frac < 0.1f32 { 0.1f32 } else { frac }
+    let min_d: u64 = if sw < sh { sw } else { sh }
+    let crop_d0: u64 = std.f32.round(min_d.to_f32() * cf).to_u64()
+    let crop_d: u64 = if crop_d0 == 0u64 { 1u64 } else if crop_d0 > min_d { min_d } else { crop_d0 }
+    let ox: u64 = (sw - crop_d) / 2u64
+    let oy: u64 = (sh - crop_d) / 2u64
+    let ds: u64 = dst_size.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(ds * ds * 4u64, 255u8)
+    let y: u64 = 0u64
+    while y < ds {
+        let sy0: u64 = oy + (y * crop_d) / ds
+        let sy1_raw: u64 = oy + ((y + 1u64) * crop_d) / ds
+        let sy1: u64 = if sy1_raw <= sy0 { sy0 + 1u64 } else if sy1_raw > oy + crop_d { oy + crop_d } else { sy1_raw }
+        let x: u64 = 0u64
+        while x < ds {
+            let sx0: u64 = ox + (x * crop_d) / ds
+            let sx1_raw: u64 = ox + ((x + 1u64) * crop_d) / ds
+            let sx1: u64 = if sx1_raw <= sx0 { sx0 + 1u64 } else if sx1_raw > ox + crop_d { ox + crop_d } else { sx1_raw }
+            let sr: u64 = 0u64
+            let sg: u64 = 0u64
+            let sb: u64 = 0u64
+            let cnt: u64 = 0u64
+            let sy: u64 = sy0
+            while sy < sy1 {
+                let sx: u64 = sx0
+                while sx < sx1 {
+                    let so: u64 = (sy * sw + sx) * 4u64
+                    sr += src[so].to_u64()
+                    sg += src[so + 1u64].to_u64()
+                    sb += src[so + 2u64].to_u64()
+                    cnt += 1u64
+                    sx += 1u64
+                }
+                sy += 1u64
+            }
+            let doff: u64 = (y * ds + x) * 4u64
+            if cnt > 0u64 {
+                out[doff] = (sr / cnt).to_u8()
+                out[doff + 1u64] = (sg / cnt).to_u8()
+                out[doff + 2u64] = (sb / cnt).to_u8()
+                out[doff + 3u64] = 255u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    .Some(move out)
+}
+
+/// Replaces each pixel's RGB with a single selected channel (for upstream-accurate B&W trichrome separations).
+@budget(max_heap_allocs: 0)
+pub fn extract_single_channel_rgba8(mut rgba: [u8], ch: ColorChannel) {
+    if ch == .None { return }
+    let off: u64 = match ch { .Red => 0u64, .Green => 1u64, .Blue => 2u64, .None => 0u64 }
+    let n: u64 = rgba.len() / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        let o: u64 = i * 4u64
+        let v: u8 = rgba[o + off]
+        rgba[o] = v
+        rgba[o + 1u64] = v
+        rgba[o + 2u64] = v
+        i += 1u64
+    }
+}
+
+/// Converts a raw pre-HUD RGBA8 framebuffer capture into a paletted `ExposureData`.
+pub fn process_captured_rgba8(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: [u8],
+    crop_frac: f32,
+    frame_size: u32,
+    exp_type: ExposureType,
+    style: FilmStyle,
+    shutter_idx: u8,
+    cpu_filter: FilterParams,
+    single_channel: ColorChannel,
+    palette_id: str,
+    palette: [u32],
+    seed: u64,
+    tag: ExposureTag,
+) -> Option<ExposureData> {
+    let fsz: u32 = if frame_size < 16u32 { 16u32 } else if frame_size > 1024u32 { 1024u32 } else { frame_size }
+    let .Some(resized) = crop_center_frac_and_resize_rgba8(src_w, src_h, src_rgba, crop_frac, fsz) else { return .None }
+    if single_channel != .None {
+        extract_single_channel_rgba8(mut resized.view_of_mut(), single_channel)
+        apply_film_pipeline_rgba8(mut resized.view_of_mut(), .BlackAndWhite, style, shutter_idx, FilterParams.identity(), seed)
+    } else {
+        apply_film_pipeline_rgba8(mut resized.view_of_mut(), exp_type, style, shutter_idx, cpu_filter, seed)
+    }
+    let .Some(pixels) = palettize_rgba8(fsz, fsz, resized.view_of(), palette, .Dithered) else { return .None }
+    .Some(ExposureData {
+        width: fsz,
+        height: fsz,
+        palette_id: palette_id.clone(),
+        pixels: move pixels,
+        tag: exposure_tag_clone(tag),
+    })
 }

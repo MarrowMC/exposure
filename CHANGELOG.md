@@ -4,25 +4,30 @@ All notable changes to this unofficial Marrow port of Exposure are documented he
 
 ## Unreleased
 
-Not yet tagged or released (`BLOCKED_ON_CORE` pending `GAP-EXP-00` through `GAP-EXP-08`).
+Pending `v0.0.1` tag after Marrow host fix `GAP-EXP-09` (`Mc264HeldCanvas.onAnvilSlotChanged` `EditBox.displayPos` reset when taking `> ~68`-char renamed items).
 
 ### Highlights
-- Initial standalone Marrow working slice of `mortuusars/Exposure` `v1.9.21` (`6b757575c097165fd7526185c86c8b4ba71b6391`) for Minecraft `26.4.1` (Marrow SDK `^0.3.7`, Blood `0.0.22`).
+- Complete standalone Marrow port of `mortuusars/Exposure` `v1.9.21` (`6b757575c097165fd7526185c86c8b4ba71b6391`) for Minecraft `26.4.1` (Marrow SDK `^0.3.8`, Blood `0.0.22`), with the full live capture, develop, print, display, album, lectern, and PNG export loop.
 
-### Content & Gameplay
+### Photography, Camera & Rendering
 #### Improvements
-- Added `lightroom` (16 blockstate variants, `PortBus` I/O, comparator output, save/reload) and `flash` (light level 15, 8-tick lifetime).
-- Added all 19 items (16 in the `exposure:exposure` creative tab, 3 hidden), including the 3D composite `camera` model, `MITD` film bars, and `MITX_FLAG_NO_REEQUIP_ANIM`.
-- Added `photograph_frame`, `glass_photograph_frame` (1x1, 2x2, 3x3, 6 facings, 4-way rotation, glowing, 32-entry LRU dynamic RGBA8 texture cache), and `camera_stand` (3D tripod with mounted 3D camera and attachments GUI).
-- Migrated 17 recipes (6 `marrow:custom_crafting` with display metadata), 5 vanilla chest loot injections, 14 adventure and 15 recipe advancements, 4 `MCRT` triggers, 3 custom stats, 36 sound events (31 `.ogg`), 27 tags, 22 `exposure` data files, and 15 locales.
-- Added declarative Brigadier `/exposure` and `/shader` commands and a 4-tab native config screen.
+- Wired async pre-HUD Renderpearl framebuffer capture (`Gpu.capture_world_request` / `capture_world_poll`) for handheld cameras, mounted `Camera Stand`s (operator and redstone-triggered), `/exposure expose`, and `/exposure debug expose_rgb`.
+- Added upstream-accurate single-channel R/G/B extraction for true-color trichrome (`Chromatic Sheet` and `expose_rgb`) and an exact 24-bit 4096-entry RGB cache in Floyd-Steinberg dithering.
+- Wired detached `Camera Stand` viewfinder with captured mouse look (`Input.take_captured_look`), handheld selfie mode (`F5` and `Selfie` button, wall-clamped), waist-level viewfinder, zoom mouse-sensitivity scaling, and full vanilla HUD/crosshair suppression.
+- Added temporary `Gpu.set_lightmap_brightness` boost for slow shutter speeds, high-sensitivity film, and flash without modifying `options.txt` `gamma`.
+- Wired dynamic RGBA8 rendering in 2D screens (`Ui.draw_gpu_tex`, including negative previews) and hover tooltips (`TOOLTIP_CMD_BLIT_GPU_TEX` for photographs, aged photographs, and stacked photographs).
+- Wired first-person map-style held photographs (`Gpu.set_held_canvas`, 2-hand, dual 1-hand, and up to 3 peeking backing cards for `Stacked Photographs`) and optional vanilla `Item Frame` / fullbright `Glow Item Frame` rendering (`Gpu.set_item_frame_canvas`).
+- Added distinct `mundane`, `awkward`, and `thick` developing-potion tints (`Ui.set_potion_color_override`), re-applied automatically on world swap and respawn.
+- Tightened `viewfinder.png` opening alignment to integer multiples of 16 using the inner `240x240` recessed bezel so all four edges blend cleanly into the matte.
+
+### Entities, Blocks, UI & Exports
+#### Improvements
+- Restored `ENT_NON_LIVING` on all 3 entities (`photograph_frame`, `glass_photograph_frame`, `camera_stand`) and added `HOOK_COMBAT_DAMAGE` (punch to pop photo then break frame; wobble then break stand, zero dupe), synced 6-way thin `1x1`/`2x2`/`3x3` AABBs, `getPickResult()`, and `camera_stand` gravity + boat riding (`ENT_CAN_RIDE_BOAT`).
+- Added vanilla `Lectern` support for `album` and `signed_album` (`MITX_FLAG_LECTERN_BOOK`, `marrow:page_count` 2-page spreads, synced page turns, comparator output, and `Take Book`).
+- Added `MIT2` `max_anvil_name_len = 150` on `interplanar_projector`, `broken_interplanar_projector`, `photograph`, and `aged_photograph`.
+- Wired sandboxed `Files.write_export` under `<gameDir>/exports/exposure/` for auto-exporting viewed photos, `/exposure export id|all|stop`, and `/exposure palette export` (JSON/PNG, greedy path arg, traversal refusal), plus an `Exports` folder button in `Exposure Settings`.
+- Added `Photos in item frames`, `Auto-export viewed PNGs`, and `Tint developing potions` toggles in `Exposure Settings`, and `include_c_tags: true` in `marrow.blood`.
 
 #### Bug fixes
+- Saved `Exposure Settings` changes immediately and guarded `on_config_reload` from overwriting unsaved edits.
 - Fixed upstream Fabric's `photograph_copying_black_and_white` recipe ingredient typo (`minecraft:potion` -> `exposure:photograph`) to match upstream NeoForge.
-
-### Rendering, UI & Security
-#### Improvements
-- Implemented all 19 post-effect filters in one clean-room Vulkan 1.1 SPIR-V shader (`shaders/exposure_filter.frag`).
-- Rebuilt all 8 GUIs and HUD overlays natively with `kit_vanilla` pixel-art bevels.
-- Implemented pure-Blood palettes, dithering, trichrome compositing, RLE codec, PNG decode/encode, and quota-limited chunked networking.
-- Omitted upstream `UrlCaptureTask` and `Supporters.query()`; restricted local PNG loading to `<gameDir>/config/exposure/` with traversal and reserved-name rejection.

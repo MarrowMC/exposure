@@ -27,17 +27,17 @@ pub enum ParsedCommand {
     ShowTexture { pub path: str, pub negative: bool }
     /// `/exposure load <relative_png_path>` (strictly relative under `<gameDir>/config/exposure/`).
     LoadPng { pub rel_path: str }
-    /// `/exposure expose [props]` (blocked on `GAP-EXP-01` framebuffer readback).
+    /// `/exposure expose [props]` (captures the live pre-HUD world framebuffer).
     Expose { pub props: str }
-    /// `/exposure export id <id> [size] [look]` (blocked on `GAP-EXP-04` sandboxed file write).
+    /// `/exposure export id <id> [size] [look]` (writes PNG to `exports/exposure/`).
     ExportId { pub id: str, pub size: u32, pub look: ExportLook }
-    /// `/exposure export all [size] [look]` (blocked on `GAP-EXP-04`).
+    /// `/exposure export all [size] [look]` (writes all world exposures to `exports/exposure/`).
     ExportAll { pub size: u32, pub look: ExportLook }
     /// `/exposure export stop`
     ExportStop
     /// `/exposure palette list`
     PaletteList
-    /// `/exposure palette export <palette> json|png <file_path>` (blocked on `GAP-EXP-04`).
+    /// `/exposure palette export <palette> json|png <file_path>` (writes to `exports/exposure/`).
     PaletteExport { pub palette_id: str, pub as_png: bool, pub rel_path: str }
     /// `/exposure debug clear_rendering_cache`
     DebugClearCache
