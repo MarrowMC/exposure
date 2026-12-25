@@ -1,7 +1,7 @@
 # Exposure Parity Matrix
 
 - **Upstream:** [`mortuusars/Exposure`](https://github.com/mortuusars/Exposure) `v1.9.21` (commit `6b757575c097165fd7526185c86c8b4ba71b6391`, MIT)
-- **Target:** Standalone Marrow (`sdk: "^0.3.9"`, `blood 0.0.22`), unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.9"`, `blood 0.0.23`), unmodified vanilla Minecraft `26.4.1`
 - **Verified snapshot:** `snap-e2623128` (`marrow 0.3.9`, `SDK_SCHEMA_HASH = 0xEBFE82A142B3FF4C`, includes `MarrowMC/marrow#858` and `#861`)
 - **Implementation:** **100% complete** (all core gaps `GAP-EXP-00..09` resolved and verified live; `0` blocked, `0` remaining)
 - **Release status:** **`SHIPPED`** (`v0.0.1`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `#858` anvil rename fix)
