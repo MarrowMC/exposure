@@ -257,11 +257,21 @@ pub fn read_album_data(meta_id: u32) -> AlbumData needs { marrow.WorldRead } {
     AlbumData.empty()
 }
 
-/// Writes `AlbumData` + `custom_model_data` photo-count float.
+/// Returns the 2-page lectern spread count (`1..=8`) for an album with `page_len` pages.
+@budget(max_heap_allocs: 0)
+pub fn album_spread_count(page_len: u64) -> u16 {
+    if page_len == 0u64 { return 1u16 }
+    let sp: u64 = (page_len + 1u64) / 2u64
+    if sp > 1024u64 { 1024u16 } else { sp.to_u16() }
+}
+
+/// Writes `AlbumData`, `marrow:page_count` (2-page spreads for vanilla lecterns), and `custom_model_data` photo-count float.
 pub fn write_album_meta(base_meta: u32, d: AlbumData) -> u32 needs { marrow.WorldWrite } {
     let p: component.ComponentPatch = component.ComponentPatch.new()
     let enc: Vec<u8> = encode_album(d)
     p.set_key(COMP_ALBUM, enc.view_of())
+    let pc: [u8; 2] = component.encode_page_count_payload(album_spread_count(d.pages.len()))
+    p.set_key(component.KEY_PAGE_COUNT, pc)
     let mid: u32 = merge_patch(base_meta, p)
     apply_cmd_snbt(mid, float_cmd_snbt(album_photo_count(d.pages.view_of())))
 }
@@ -276,11 +286,13 @@ pub fn read_signed_album_data(meta_id: u32) -> SignedAlbumData needs { marrow.Wo
     SignedAlbumData { title: "", author: "", pages: Vec.new<AlbumPage>() }
 }
 
-/// Writes `SignedAlbumData` + `COMP_FOIL` glint flag.
+/// Writes `SignedAlbumData`, `marrow:page_count` (2-page spreads for vanilla lecterns), and `COMP_FOIL` glint flag.
 pub fn write_signed_album_meta(d: SignedAlbumData, glint: bool) -> u32 needs { marrow.WorldWrite } {
     let p: component.ComponentPatch = component.ComponentPatch.new()
     let enc: Vec<u8> = encode_signed_album(d)
     p.set_key(COMP_SIGNED_ALBUM, enc.view_of())
+    let pc: [u8; 2] = component.encode_page_count_payload(album_spread_count(d.pages.len()))
+    p.set_key(component.KEY_PAGE_COUNT, pc)
     let fv: Vec<u8> = component.encode_i32_payload(if glint { 1i32 } else { 0i32 })
     p.set_key(COMP_FOIL, fv.view_of())
     merge_patch(0u32, p)

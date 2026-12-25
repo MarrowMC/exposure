@@ -22,7 +22,7 @@ test "mcnt content pack registers exact upstream counts and validates cleanly" {
     assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 1u32
     assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 2u32
     assert v.custom_stat_count() == 3u32
-    assert v.item_extras_count() == 2u32
+    assert v.item_extras_count() == 3u32
 }
 
 test "spirv filter module header and push constant encoding are valid and zero-alloc" {
@@ -544,4 +544,61 @@ test "3d mesh builders produce non-empty valid Vertex32 geometry" {
     assert wf.vertex_count() > gf.vertex_count() && gf.vertex_count() > 0u64
     assert pq.vertex_count() == 4u64 && pq.index_count() == 6u64
     assert cs.vertex_count() >= 100u64 && (cs.index_count() % 3u64) == 0u64
+}
+
+test "photo frame 6-way relative AABB, album spread count, and capture helpers" {
+    // 1x1, 2x2, 3x3 across all 6 facings stay within [-4, 4] and have positive thin thickness.
+    let f: u8 = 0u8
+    while f < 6u8 {
+        let sz: u8 = 0u8
+        while sz < 3u8 {
+            let (x0, y0, z0, x1, y1, z1): (f64, f64, f64, f64, f64, f64) = photo_frame_rel_aabb(f, sz)
+            assert x0 < x1 && y0 < y1 && z0 < z1
+            assert x0 >= -4.0f64 && x1 <= 4.0f64 && y0 >= -4.0f64 && y1 <= 4.0f64 && z0 >= -4.0f64 && z1 <= 4.0f64
+            let dx: f64 = x1 - x0
+            let dy: f64 = y1 - y0
+            let dz: f64 = z1 - z0
+            let min_t: f64 = if dx < dy { if dx < dz { dx } else { dz } } else { if dy < dz { dy } else { dz } }
+            assert min_t > 0.1f64 && min_t < 0.2f64
+            sz += 1u8
+        }
+        f += 1u8
+    }
+    assert album_spread_count(0u64) == 1u16
+    assert album_spread_count(1u64) == 1u16
+    assert album_spread_count(2u64) == 1u16
+    assert album_spread_count(3u64) == 2u16
+    assert album_spread_count(4u64) == 2u16
+    assert album_spread_count(16u64) == 8u16
+    assert export_look_from_u8(export_look_to_u8(.Aged)) == .Aged
+    assert export_look_from_u8(export_look_to_u8(.NegativeFilm)) == .NegativeFilm
+    assert capture_lightmap_brightness(SHUTTER_SPEED_DEFAULT_IDX, 0.0f32, false) < 0.0f32
+    assert capture_lightmap_brightness(SHUTTER_SPEED_DEFAULT_IDX, 2.0f32, false) > 0.6f32
+    assert capture_lightmap_brightness(SHUTTER_SPEED_DEFAULT_IDX, 0.0f32, true) > 0.6f32
+
+    // Center-crop + box-resize forces opaque alpha and preserves center color.
+    let src: Vec<u8> = Vec.filled<u8>(32u64 * 32u64 * 4u64, 0u8)
+    let y: u64 = 0u64
+    while y < 32u64 {
+        let x: u64 = 0u64
+        while x < 32u64 {
+            let o: u64 = (y * 32u64 + x) * 4u64
+            if x >= 8u64 && x < 24u64 && y >= 8u64 && y < 24u64 {
+                src[o] = 220u8; src[o + 1u64] = 40u8; src[o + 2u64] = 40u8; src[o + 3u64] = 128u8
+            } else {
+                src[o] = 20u8; src[o + 1u64] = 200u8; src[o + 2u64] = 20u8; src[o + 3u64] = 255u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let .Some(cr) = crop_center_frac_and_resize_rgba8(32u32, 32u32, src.view_of(), 0.5f32, 16u32) else { assert false; return }
+    assert cr.len() == 16u64 * 16u64 * 4u64
+    assert cr[0u64] == 220u8 && cr[1u64] == 40u8 && cr[3u64] == 255u8
+    let pal: ColorPalette = palette_map_colors_plus()
+    let .Some(ed) = process_captured_rgba8(
+        32u32, 32u32, src.view_of(), 0.5f32, 16u32, .Color, FilmStyle.empty(),
+        SHUTTER_SPEED_DEFAULT_IDX, FilterParams.identity(), .None, pal.id, pal.colors.view_of(), 42u64, ExposureTag.empty(),
+    ) else { assert false; return }
+    assert ed.width == 16u32 && ed.height == 16u32 && ed.pixels.len() == 256u64
 }

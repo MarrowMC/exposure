@@ -445,7 +445,8 @@ pub fn rd_frame(mut r: BinReader, src: [u8]) -> Frame {
     }
 }
 
-priv fn wr_film_style(mut b: std.bytes.Bytes, s: FilmStyle) {
+/// Encodes a `FilmStyle` record into `b`.
+pub fn wr_film_style(mut b: std.bytes.Bytes, s: FilmStyle) {
     wr_f32(mut b, s.sensitivity)
     wr_f32(mut b, s.contrast)
     b.push_byte(s.levels.shadows)
@@ -462,8 +463,9 @@ priv fn wr_film_style(mut b: std.bytes.Bytes, s: FilmStyle) {
     wr_f32(mut b, s.noise)
 }
 
+/// Decodes a `FilmStyle` record from `src`.
 @budget(max_heap_allocs: 0)
-priv fn rd_film_style(mut r: BinReader, src: [u8]) -> FilmStyle {
+pub fn rd_film_style(mut r: BinReader, src: [u8]) -> FilmStyle {
     let sens: f32 = rd_f32(mut r, src)
     let con: f32 = rd_f32(mut r, src)
     let sh: u8 = rd_u8(mut r, src)

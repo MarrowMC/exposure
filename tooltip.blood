@@ -12,12 +12,59 @@ priv const TT_RED: u32 = 0xFF55_55FFu32
 priv const TT_GREEN: u32 = 0x55FF_55FFu32
 priv const TT_WHITE: u32 = 0xFFFF_FFFFu32
 
-/// Handles `on_item_tooltip` for `exposure:*` items.
+priv fn emit_photo_tooltip_thumb(
+    mut rc: ExposureRenderCache,
+    reg: ExposureRegistries,
+    cfg: ExposureConfig,
+    exposures: Map<str, ExposureData>,
+    frame: Frame,
+    aged: bool,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+    mut to_req: Vec<str>,
+) needs { marrow.Ui, marrow.Assets, marrow.Gpu } {
+    let paper_tex: str = if aged {
+        "exposure:textures/photograph/aged_photograph.png"
+    } else {
+        "exposure:textures/photograph/photograph.png"
+    }
+    if frame_is_texture(frame) {
+        let tb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+        let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, paper_tex, 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
+        let tint: u32 = if aged { 0xE8C8_96FFu32 } else { 0xFFFF_FFFFu32 }
+        let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, frame.identifier, 4i32, 4i32, 56u16, 56u16, 0.0f32, 0.0f32, 56u16, 56u16, tint)
+        if aged {
+            let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, "exposure:textures/photograph/aged_photograph_overlay.png", 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
+        }
+        let _: u32 = marrow.Ui.tooltip_add_component(64u16, 66u16, tb.buf.view_of())
+        return
+    }
+    let censor: bool = should_censor_frame(cfg, frame, local_uuid_hi, local_uuid_lo)
+    let (_, tid): (u32, u32) = ensure_photo_gpu(mut rc, frame, aged, false, censor, reg, exposures, mut to_req)
+    if tid != 0u32 {
+        let tb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+        let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, paper_tex, 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
+        let _: bool = marrow.tooltip_cmd_blit_gpu_tex(mut tb, 4i32, 4i32, 56u16, 56u16, tid, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0xFFFF_FFFFu32, 0u8)
+        if aged {
+            let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, "exposure:textures/photograph/aged_photograph_overlay.png", 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
+        }
+        let _: u32 = marrow.Ui.tooltip_add_component(64u16, 66u16, tb.buf.view_of())
+    } else {
+        let _: bool = marrow.Ui.tooltip_add_line("Loading preview...", TT_DARK_GRAY, 0u8)
+    }
+}
+
+/// Handles `on_item_tooltip` for `exposure:*` items (including live dynamic GPU-texture thumbnails).
 pub fn handle_item_tooltip(
     ids: IdTable,
     reg: ExposureRegistries,
     cfg: ExposureConfig,
-) needs { marrow.Ui, marrow.WorldRead } {
+    mut rc: ExposureRenderCache,
+    exposures: Map<str, ExposureData>,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+    mut to_req: Vec<str>,
+) needs { marrow.Ui, marrow.WorldRead, marrow.Assets, marrow.Gpu } {
     let .Some(tc) = marrow.Ui.tooltip_context() else { return }
     let h: u64 = tc.item_hash
     let mid: u32 = tc.meta_id
@@ -114,24 +161,7 @@ pub fn handle_item_tooltip(
             if (pd.frame.flags & FRAME_FLAG_CHROMATIC) != 0u16 {
                 let _: bool = marrow.Ui.tooltip_add_line("Chromatic", TT_GOLD, 0u8)
             }
-            // Embedded crisp thumbnail for static bundled texture-backed photographs.
-            if frame_is_texture(pd.frame) {
-                let tb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
-                let paper_tex: str = if h == ids.aged_photograph {
-                    "exposure:textures/photograph/aged_photograph.png"
-                } else {
-                    "exposure:textures/photograph/photograph.png"
-                }
-                let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, paper_tex, 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
-                let tint: u32 = if h == ids.aged_photograph { 0xE8C8_96FFu32 } else { 0xFFFF_FFFFu32 }
-                let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, pd.frame.identifier, 4i32, 4i32, 56u16, 56u16, 0.0f32, 0.0f32, 56u16, 56u16, tint)
-                if h == ids.aged_photograph {
-                    let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, "exposure:textures/photograph/aged_photograph_overlay.png", 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
-                }
-                let _: u32 = marrow.Ui.tooltip_add_component(64u16, 66u16, tb.buf.view_of())
-            } else {
-                let _: bool = marrow.Ui.tooltip_add_line("ID: ${pd.frame.identifier}", TT_DARK_GRAY, 0u8)
-            }
+            emit_photo_tooltip_thumb(mut rc, reg, cfg, exposures, pd.frame, h == ids.aged_photograph, local_uuid_hi, local_uuid_lo, mut to_req)
             if cfg.recipe_tooltips_without_jei && shift {
                 if pd.generation < 2u8 && h == ids.photograph {
                     if pd.exp_type == .BlackAndWhite {
@@ -149,6 +179,12 @@ pub fn handle_item_tooltip(
     if h == ids.stacked_photographs {
         let sd: StackedPhotosData = read_stacked_data(mid)
         let _: bool = marrow.Ui.tooltip_add_line("Photographs: ${sd.items.len()}/${cfg.stacked_photographs_size}", TT_GRAY, 0u8)
+        if !sd.items.is_empty() {
+            let ti: u64 = sd.items.len() - 1u64
+            if !sd.items[ti].photo.frame.identifier.is_empty() {
+                emit_photo_tooltip_thumb(mut rc, reg, cfg, exposures, sd.items[ti].photo.frame, sd.items[ti].aged, local_uuid_hi, local_uuid_lo, mut to_req)
+            }
+        }
         let _: bool = marrow.Ui.tooltip_add_line("Right-click in inventory to unstack", TT_DARK_GRAY, 0u8)
         return
     }

@@ -487,6 +487,21 @@
       "body": {
         "ticks": 14
       }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/execute as @p at @s run playsound minecraft:item.book.page_turn player @s ~ ~ ~ 1 1"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 14
+      }
     }
   ],
   "assertions": [
