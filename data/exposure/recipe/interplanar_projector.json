@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "PRP",
+    "RER",
+    "PRP"
+  ],
+  "key": {
+    "P": "minecraft:tinted_glass",
+    "R": "minecraft:redstone",
+    "E": "minecraft:ender_eye"
+  },
+  "result": {
+    "id": "exposure:interplanar_projector",
+    "count": 1
+  }
+}

@@ -1,0 +1,299 @@
+namespace exposure
+
+// Color palettes (`exposure:map_colors` and `exposure:map_colors_plus`) and
+// zero-allocation nearest-color lookup, JSON parser, and JSON/PNG exporters.
+// Colors are stored in `0xAARRGGBB` order matching upstream `ColorPalette`.
+
+/// Number of entries in a standard Exposure 8-bit indexed palette.
+pub const PALETTE_MAX_COLORS: u64 = 256u64
+
+/// Canonical ID of the default Exposure palette.
+pub const PALETTE_ID_MAP_COLORS_PLUS: str = "exposure:map_colors_plus"
+
+/// Canonical ID of the classic vanilla map-colors palette.
+pub const PALETTE_ID_MAP_COLORS: str = "exposure:map_colors"
+
+/// Exact 256-entry `exposure:map_colors` palette (`0xAARRGGBB`).
+pub const MAP_COLORS_ARGB: [u32; 256] = [
+    0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF597D27u32, 0xFF6D9930u32, 0xFF7FB238u32, 0xFF435E1Du32,
+    0xFFAEA473u32, 0xFFD5C98Cu32, 0xFFF7E9A3u32, 0xFF827B56u32, 0xFF8C8C8Cu32, 0xFFABABABu32, 0xFFC7C7C7u32, 0xFF696969u32,
+    0xFFB40000u32, 0xFFDC0000u32, 0xFFFF0000u32, 0xFF870000u32, 0xFF7070B4u32, 0xFF8A8ADCu32, 0xFFA0A0FFu32, 0xFF545487u32,
+    0xFF757575u32, 0xFF909090u32, 0xFFA7A7A7u32, 0xFF585858u32, 0xFF005700u32, 0xFF006A00u32, 0xFF007C00u32, 0xFF004100u32,
+    0xFFB4B4B4u32, 0xFFDCDCDCu32, 0xFFFFFFFFu32, 0xFF878787u32, 0xFF737681u32, 0xFF8D909Eu32, 0xFFA4A8B8u32, 0xFF565861u32,
+    0xFF6A4C36u32, 0xFF825E42u32, 0xFF976D4Du32, 0xFF4F3928u32, 0xFF4F4F4Fu32, 0xFF606060u32, 0xFF707070u32, 0xFF3B3B3Bu32,
+    0xFF2D2DB4u32, 0xFF3737DCu32, 0xFF4040FFu32, 0xFF212187u32, 0xFF645432u32, 0xFF7B663Eu32, 0xFF8F7748u32, 0xFF4B3F26u32,
+    0xFFB4B1ACu32, 0xFFDCD9D3u32, 0xFFFFFCF5u32, 0xFF878581u32, 0xFF985924u32, 0xFFBA6D2Cu32, 0xFFD87F33u32, 0xFF72431Bu32,
+    0xFF7D3598u32, 0xFF9941BAu32, 0xFFB24CD8u32, 0xFF5E2872u32, 0xFF486C98u32, 0xFF5884BAu32, 0xFF6699D8u32, 0xFF365172u32,
+    0xFFA1A124u32, 0xFFC5C52Cu32, 0xFFE5E533u32, 0xFF79791Bu32, 0xFF599011u32, 0xFF6DB015u32, 0xFF7FCC19u32, 0xFF436C0Du32,
+    0xFFAA5974u32, 0xFFD06D8Eu32, 0xFFF27FA5u32, 0xFF804357u32, 0xFF353535u32, 0xFF414141u32, 0xFF4C4C4Cu32, 0xFF282828u32,
+    0xFF6C6C6Cu32, 0xFF848484u32, 0xFF999999u32, 0xFF515151u32, 0xFF35596Cu32, 0xFF416D84u32, 0xFF4C7F99u32, 0xFF284351u32,
+    0xFF592C7Du32, 0xFF6D3699u32, 0xFF7F3FB2u32, 0xFF43215Eu32, 0xFF24357Du32, 0xFF2C4199u32, 0xFF334CB2u32, 0xFF1B285Eu32,
+    0xFF483524u32, 0xFF58412Cu32, 0xFF664C33u32, 0xFF36281Bu32, 0xFF485924u32, 0xFF586D2Cu32, 0xFF667F33u32, 0xFF36431Bu32,
+    0xFF6C2424u32, 0xFF842C2Cu32, 0xFF993333u32, 0xFF511B1Bu32, 0xFF111111u32, 0xFF151515u32, 0xFF191919u32, 0xFF0D0D0Du32,
+    0xFFB0A836u32, 0xFFD7CD42u32, 0xFFFAEE4Du32, 0xFF847E28u32, 0xFF409A96u32, 0xFF4FBCB7u32, 0xFF5CDBD5u32, 0xFF307370u32,
+    0xFF345AB4u32, 0xFF3F6EDCu32, 0xFF4A80FFu32, 0xFF274387u32, 0xFF009928u32, 0xFF00BB32u32, 0xFF00D93Au32, 0xFF00721Eu32,
+    0xFF5B3C22u32, 0xFF6F4A2Au32, 0xFF815631u32, 0xFF442D19u32, 0xFF4F0100u32, 0xFF600100u32, 0xFF700200u32, 0xFF3B0100u32,
+    0xFF937C71u32, 0xFFB4988Au32, 0xFFD1B1A1u32, 0xFF6E5D55u32, 0xFF703919u32, 0xFF89461Fu32, 0xFF9F5224u32, 0xFF542B13u32,
+    0xFF693D4Cu32, 0xFF804B5Du32, 0xFF95576Cu32, 0xFF4E2E39u32, 0xFF4F4C61u32, 0xFF605D77u32, 0xFF706C8Au32, 0xFF3B3949u32,
+    0xFF835D19u32, 0xFFA0721Fu32, 0xFFBA8524u32, 0xFF624613u32, 0xFF485225u32, 0xFF58642Du32, 0xFF677535u32, 0xFF363D1Cu32,
+    0xFF703637u32, 0xFF8A4243u32, 0xFFA04D4Eu32, 0xFF542829u32, 0xFF281C18u32, 0xFF31231Eu32, 0xFF392923u32, 0xFF1E1512u32,
+    0xFF5F4B45u32, 0xFF745C54u32, 0xFF876B62u32, 0xFF473833u32, 0xFF3D4040u32, 0xFF4B4F4Fu32, 0xFF575C5Cu32, 0xFF2E3030u32,
+    0xFF56333Eu32, 0xFF693E4Bu32, 0xFF7A4958u32, 0xFF40262Eu32, 0xFF352B40u32, 0xFF41354Fu32, 0xFF4C3E5Cu32, 0xFF282030u32,
+    0xFF352318u32, 0xFF412B1Eu32, 0xFF4C3223u32, 0xFF281A12u32, 0xFF35391Du32, 0xFF414624u32, 0xFF4C522Au32, 0xFF282B16u32,
+    0xFF642A20u32, 0xFF7A3327u32, 0xFF8E3C2Eu32, 0xFF4B1F18u32, 0xFF1A0F0Bu32, 0xFF1F120Du32, 0xFF251610u32, 0xFF130B08u32,
+    0xFF852122u32, 0xFFA3292Au32, 0xFFBD3031u32, 0xFF641919u32, 0xFF682C44u32, 0xFF7F3653u32, 0xFF943F61u32, 0xFF4E2133u32,
+    0xFF401114u32, 0xFF4F1519u32, 0xFF5C191Du32, 0xFF300D0Fu32, 0xFF0F585Eu32, 0xFF126C73u32, 0xFF167E86u32, 0xFF0B4246u32,
+    0xFF286462u32, 0xFF327A78u32, 0xFF3A8E8Cu32, 0xFF1E4B4Au32, 0xFF3C1F2Bu32, 0xFF4A2535u32, 0xFF562C3Eu32, 0xFF2D1720u32,
+    0xFF0E7F5Du32, 0xFF119B72u32, 0xFF14B485u32, 0xFF0A5F46u32, 0xFF464646u32, 0xFF565656u32, 0xFF646464u32, 0xFF343434u32,
+    0xFF987B67u32, 0xFFBA967Eu32, 0xFFD8AF93u32, 0xFF725C4Du32, 0xFF597569u32, 0xFF6D9081u32, 0xFF7FA796u32, 0xFF43584Fu32,
+    0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0xFF000000u32, 0x00000000u32,
+]
+
+/// Exact 256-entry `exposure:map_colors_plus` palette (`0xAARRGGBB`).
+pub const MAP_COLORS_PLUS_ARGB: [u32; 256] = [
+    0xFF000000u32, 0xFF02260Fu32, 0xFF211C37u32, 0xFFFF8058u32, 0xFF597D27u32, 0xFF6D9930u32, 0xFF7FB238u32, 0xFF435E1Du32,
+    0xFFAEA473u32, 0xFFD5C98Cu32, 0xFFF7E9A3u32, 0xFF827B56u32, 0xFF8C8C8Cu32, 0xFFABABABu32, 0xFFC7C7C7u32, 0xFF696969u32,
+    0xFFB40000u32, 0xFFDC0000u32, 0xFFFF0000u32, 0xFF870000u32, 0xFF7070B4u32, 0xFF8A8ADCu32, 0xFFA0A0FFu32, 0xFF545487u32,
+    0xFF757575u32, 0xFF909090u32, 0xFFA7A7A7u32, 0xFF585858u32, 0xFF005700u32, 0xFF006A00u32, 0xFF007C00u32, 0xFF004100u32,
+    0xFFB4B4B4u32, 0xFFDCDCDCu32, 0xFFFFFFFFu32, 0xFF878787u32, 0xFF737681u32, 0xFF8D909Eu32, 0xFFA4A8B8u32, 0xFF565861u32,
+    0xFF6A4C36u32, 0xFF825E42u32, 0xFF976D4Du32, 0xFF4F3928u32, 0xFF4F4F4Fu32, 0xFF606060u32, 0xFF707070u32, 0xFF3B3B3Bu32,
+    0xFF2D2DB4u32, 0xFF3737DCu32, 0xFF4040FFu32, 0xFF212187u32, 0xFF645432u32, 0xFF7B663Eu32, 0xFF8F7748u32, 0xFF4B3F26u32,
+    0xFFB4B1ACu32, 0xFFDCD9D3u32, 0xFFFFFCF5u32, 0xFF878581u32, 0xFF985924u32, 0xFFBA6D2Cu32, 0xFFD87F33u32, 0xFF72431Bu32,
+    0xFF7D3598u32, 0xFF9941BAu32, 0xFFB24CD8u32, 0xFF5E2872u32, 0xFF486C98u32, 0xFF5884BAu32, 0xFF6699D8u32, 0xFF365172u32,
+    0xFFA1A124u32, 0xFFC5C52Cu32, 0xFFE5E533u32, 0xFF79791Bu32, 0xFF599011u32, 0xFF6DB015u32, 0xFF7FCC19u32, 0xFF436C0Du32,
+    0xFFAA5974u32, 0xFFD06D8Eu32, 0xFFF27FA5u32, 0xFF804357u32, 0xFF353535u32, 0xFF414141u32, 0xFF4C4C4Cu32, 0xFF282828u32,
+    0xFF6C6C6Cu32, 0xFF848484u32, 0xFF999999u32, 0xFF515151u32, 0xFF35596Cu32, 0xFF416D84u32, 0xFF4C7F99u32, 0xFF284351u32,
+    0xFF592C7Du32, 0xFF6D3699u32, 0xFF7F3FB2u32, 0xFF43215Eu32, 0xFF24357Du32, 0xFF2C4199u32, 0xFF334CB2u32, 0xFF1B285Eu32,
+    0xFF483524u32, 0xFF58412Cu32, 0xFF664C33u32, 0xFF36281Bu32, 0xFF485924u32, 0xFF586D2Cu32, 0xFF667F33u32, 0xFF36431Bu32,
+    0xFF6C2424u32, 0xFF842C2Cu32, 0xFF993333u32, 0xFF511B1Bu32, 0xFF111111u32, 0xFF151515u32, 0xFF191919u32, 0xFF0D0D0Du32,
+    0xFFB0A836u32, 0xFFD7CD42u32, 0xFFFAEE4Du32, 0xFF847E28u32, 0xFF409A96u32, 0xFF4FBCB7u32, 0xFF5CDBD5u32, 0xFF307370u32,
+    0xFF345AB4u32, 0xFF3F6EDCu32, 0xFF4A80FFu32, 0xFF274387u32, 0xFF009928u32, 0xFF00BB32u32, 0xFF00D93Au32, 0xFF00721Eu32,
+    0xFF5B3C22u32, 0xFF6F4A2Au32, 0xFF815631u32, 0xFF442D19u32, 0xFF4F0100u32, 0xFF600100u32, 0xFF700200u32, 0xFF3B0100u32,
+    0xFF937C71u32, 0xFFB4988Au32, 0xFFD1B1A1u32, 0xFF6E5D55u32, 0xFF703919u32, 0xFF89461Fu32, 0xFF9F5224u32, 0xFF542B13u32,
+    0xFF693D4Cu32, 0xFF804B5Du32, 0xFF95576Cu32, 0xFF4E2E39u32, 0xFF4F4C61u32, 0xFF605D77u32, 0xFF706C8Au32, 0xFF3B3949u32,
+    0xFF835D19u32, 0xFFA0721Fu32, 0xFFBA8524u32, 0xFF624613u32, 0xFF485225u32, 0xFF58642Du32, 0xFF677535u32, 0xFF363D1Cu32,
+    0xFF703637u32, 0xFF8A4243u32, 0xFFA04D4Eu32, 0xFF542829u32, 0xFF281C18u32, 0xFF31231Eu32, 0xFF392923u32, 0xFF1E1512u32,
+    0xFF5F4B45u32, 0xFF745C54u32, 0xFF876B62u32, 0xFF473833u32, 0xFF3D4040u32, 0xFF4B4F4Fu32, 0xFF575C5Cu32, 0xFF2E3030u32,
+    0xFF56333Eu32, 0xFF693E4Bu32, 0xFF7A4958u32, 0xFF40262Eu32, 0xFF352B40u32, 0xFF41354Fu32, 0xFF4C3E5Cu32, 0xFF282030u32,
+    0xFF352318u32, 0xFF412B1Eu32, 0xFF4C3223u32, 0xFF281A12u32, 0xFF35391Du32, 0xFF414624u32, 0xFF4C522Au32, 0xFF282B16u32,
+    0xFF642A20u32, 0xFF7A3327u32, 0xFF8E3C2Eu32, 0xFF4B1F18u32, 0xFF1A0F0Bu32, 0xFF1F120Du32, 0xFF251610u32, 0xFF130B08u32,
+    0xFF852122u32, 0xFFA3292Au32, 0xFFBD3031u32, 0xFF641919u32, 0xFF682C44u32, 0xFF7F3653u32, 0xFF943F61u32, 0xFF4E2133u32,
+    0xFF401114u32, 0xFF4F1519u32, 0xFF5C191Du32, 0xFF300D0Fu32, 0xFF0F585Eu32, 0xFF126C73u32, 0xFF167E86u32, 0xFF0B4246u32,
+    0xFF286462u32, 0xFF327A78u32, 0xFF3A8E8Cu32, 0xFF1E4B4Au32, 0xFF3C1F2Bu32, 0xFF4A2535u32, 0xFF562C3Eu32, 0xFF2D1720u32,
+    0xFF0E7F5Du32, 0xFF119B72u32, 0xFF14B485u32, 0xFF0A5F46u32, 0xFF464646u32, 0xFF565656u32, 0xFF646464u32, 0xFF343434u32,
+    0xFF987B67u32, 0xFFBA967Eu32, 0xFFD8AF93u32, 0xFF725C4Du32, 0xFF597569u32, 0xFF6D9081u32, 0xFF7FA796u32, 0xFF43584Fu32,
+    0xFFE9A5ACu32, 0xFFFCCD96u32, 0xFFA2B7F9u32, 0xFFFFA274u32, 0xFFFFF5C8u32, 0xFFDAE9FFu32, 0xFFFFDCF5u32, 0x00000000u32,
+]
+
+/// Named 8-bit indexed color palette (up to 256 `0xAARRGGBB` entries).
+@derive(Eq)
+pub struct ColorPalette {
+    /// Canonical identifier (`"ns:path"`).
+    pub id: str
+    /// Palette colors in `0xAARRGGBB` order (1..=256 entries; index 0 is transparent/black).
+    pub colors: Vec<u32>
+}
+
+/// Builds the built-in `exposure:map_colors_plus` palette.
+pub fn palette_map_colors_plus() -> ColorPalette {
+    let v: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        v.push(MAP_COLORS_PLUS_ARGB[i])
+        i += 1u64
+    }
+    ColorPalette { id: PALETTE_ID_MAP_COLORS_PLUS, colors: move v }
+}
+
+/// Builds the built-in `exposure:map_colors` palette.
+pub fn palette_map_colors() -> ColorPalette {
+    let v: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        v.push(MAP_COLORS_ARGB[i])
+        i += 1u64
+    }
+    ColorPalette { id: PALETTE_ID_MAP_COLORS, colors: move v }
+}
+
+/// Returns the `0xAARRGGBB` color for `index`, clamping out-of-range indices to `0xFF000000`.
+@budget(max_heap_allocs: 0)
+pub fn palette_color_at(colors: [u32], index: u8) -> u32 {
+    let i: u64 = index.to_u64()
+    if i < colors.len() { colors[i] } else { 0xFF00_0000u32 }
+}
+
+/// Computes redmean-weighted squared perceptual distance between two RGB triples.
+@budget(max_heap_allocs: 0)
+pub fn rgb_distance_sq(r1: i32, g1: i32, b1: i32, r2: i32, g2: i32, b2: i32) -> i64 {
+    let rmean: i64 = ((r1 + r2) >> 1i32).to_i64()
+    let dr: i64 = (r1 - r2).to_i64()
+    let dg: i64 = (g1 - g2).to_i64()
+    let db: i64 = (b1 - b2).to_i64()
+    (((512i64 + rmean) * dr * dr) >> 8i64) + 4i64 * dg * dg + (((767i64 - rmean) * db * db) >> 8i64)
+}
+
+/// Finds the closest opaque palette index (`0..=255`) to `(r, g, b)` with zero heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn palette_nearest_index(colors: [u32], r: u8, g: u8, b: u8) -> u8 {
+    let n: u64 = if colors.len() > PALETTE_MAX_COLORS { PALETTE_MAX_COLORS } else { colors.len() }
+    if n == 0u64 {
+        return 0u8
+    }
+    let ri: i32 = r.to_i32()
+    let gi: i32 = g.to_i32()
+    let bi: i32 = b.to_i32()
+    let best_idx: u64 = 0u64
+    let best_d: i64 = std.i64.MAX
+    let i: u64 = 0u64
+    while i < n {
+        let c: u32 = colors[i]
+        let ca: u32 = (c >> 24u32) & 0xFFu32
+        if ca >= 128u32 {
+            let cr: i32 = ((c >> 16u32) & 0xFFu32).to_i32()
+            let cg: i32 = ((c >> 8u32) & 0xFFu32).to_i32()
+            let cb: i32 = (c & 0xFFu32).to_i32()
+            let d: i64 = rgb_distance_sq(ri, gi, bi, cr, cg, cb)
+            if d < best_d {
+                best_d = d
+                best_idx = i
+                if d == 0i64 {
+                    return i.to_u8()
+                }
+            }
+        }
+        i += 1u64
+    }
+    best_idx.to_u8()
+}
+
+/// Parses a 6-digit (`RRGGBB`) or 8-digit (`AARRGGBB`) hex color string (optional leading `#`).
+@budget(max_heap_allocs: 0)
+pub fn parse_hex_argb(s: str) -> Option<u32> {
+    let n: u64 = s.len()
+    let start: u64 = if n > 0u64 && s.byte(0u64) == '#' { 1u64 } else { 0u64 }
+    let digits: u64 = n - start
+    if digits != 6u64 && digits != 8u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < n {
+        let ch: u8 = s.byte(i)
+        let nib: u32 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u32()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a' + 10u8).to_u32()
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A' + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | nib
+        i += 1u64
+    }
+    if digits == 6u64 {
+        .Some(0xFF00_0000u32 | acc)
+    } else {
+        .Some(acc)
+    }
+}
+
+/// Formats an `0xAARRGGBB` color as an uppercase 8-character hex string.
+pub fn format_hex_argb(c: u32) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let shift: i32 = 28i32
+    while shift >= 0i32 {
+        let nib: u64 = ((c >> shift.to_u32()) & 0xFu32).to_u64()
+        b.push_byte(hex.byte(nib))
+        shift -= 4i32
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "FF000000" }
+}
+
+/// Converts `0xAARRGGBB` to Marrow UI canonical `0xRRGGBBAA`.
+@budget(max_heap_allocs: 0)
+pub fn argb_to_rgba(argb: u32) -> u32 {
+    ((argb & 0x00FF_FFFFu32) << 8u32) | ((argb >> 24u32) & 0xFFu32)
+}
+
+/// Parses an upstream `data/<ns>/exposure/color_palette/<name>.json` payload (`{"colors":["AARRGGBB",...]}`).
+pub fn parse_palette_json(id: str, raw: [u8]) -> Option<ColorPalette> {
+    if raw.len() == 0u64 || raw.len() > 65_536u64 {
+        return .None
+    }
+    let txt: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    let key_pos: u64 = try { txt.find("\"colors\"")? } catch { std.NotFound { .. } => return .None }
+    let lb: u64 = try { txt.find_from("[", key_pos)? } catch { std.NotFound { .. } => return .None }
+    let rb: u64 = try { txt.find_from("]", lb)? } catch { std.NotFound { .. } => return .None }
+    let colors: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let i: u64 = lb + 1u64
+    while i < rb {
+        if txt.byte(i) == '"' {
+            let q2: u64 = try { txt.find_from("\"", i + 1u64)? } catch { std.NotFound { .. } => return .None }
+            if q2 > rb || q2 - (i + 1u64) > 9u64 {
+                return .None
+            }
+            if !txt.is_char_boundary(i + 1u64) || !txt.is_char_boundary(q2) {
+                return .None
+            }
+            let tok: str = txt[(i + 1u64)..q2].clone()
+            let .Some(c) = parse_hex_argb(tok) else { return .None }
+            if colors.len() >= PALETTE_MAX_COLORS {
+                return .None
+            }
+            colors.push(c)
+            i = q2 + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if colors.is_empty() {
+        return .None
+    }
+    .Some(ColorPalette { id: id.clone(), colors: move colors })
+}
+
+/// Serializes `pal` to upstream-compatible JSON bytes.
+pub fn palette_to_json(pal: ColorPalette) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pal.colors.len() * 14u64 + 32u64)
+    b.push_str("{\n  \"colors\": [\n")
+    let i: u64 = 0u64
+    while i < pal.colors.len() {
+        if (i & 3u64) == 0u64 {
+            b.push_str("    ")
+        }
+        b.push_byte('"')
+        b.push_str(format_hex_argb(pal.colors[i]))
+        b.push_byte('"')
+        if i + 1u64 < pal.colors.len() {
+            b.push_byte(',')
+        }
+        if (i & 3u64) == 3u64 || i + 1u64 == pal.colors.len() {
+            b.push_byte('\n')
+        } else {
+            b.push_byte(' ')
+        }
+        i += 1u64
+    }
+    b.push_str("  ]\n}\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `pal` as a `16x16` RGBA8 PNG swatch image (padded with transparent pixels if `< 256`).
+pub fn palette_to_png(pal: ColorPalette) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let n: u64 = if pal.colors.len() > 256u64 { 256u64 } else { pal.colors.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u32 = pal.colors[i]
+        let o: u64 = i * 4u64
+        rgba[o] = ((c >> 16u32) & 0xFFu32).to_u8()
+        rgba[o + 1u64] = ((c >> 8u32) & 0xFFu32).to_u8()
+        rgba[o + 2u64] = (c & 0xFFu32).to_u8()
+        rgba[o + 3u64] = ((c >> 24u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+    image.encode_png_rgba8_compressed(16u32, 16u32, rgba.view_of(), false)
+}

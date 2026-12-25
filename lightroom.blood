@@ -1,0 +1,453 @@
+namespace exposure
+
+// Pure-Blood Lightroom printing rules, comparator math, attachment slot rules,
+// and a strict-conservation inventory slot-click engine (zero dupe, zero void,
+// locked-slot protection for open `CameraAttachmentsScreen` / `AlbumScreen`).
+
+/// Active printing process derived from `PrintingMode`, frame type, and chromatic step.
+@derive(Copy, Eq)
+pub enum PrintingProcess {
+    /// Regular B&W print (consumes paper + black dye).
+    BlackAndWhite
+    /// Regular color print (consumes paper + C/M/Y/K dyes).
+    Color
+    /// Chromatic step 0: Red layer (consumes paper + magenta + yellow).
+    ChromaticRed
+    /// Chromatic step 1: Green layer (consumes 1-layer sheet + cyan + yellow).
+    ChromaticGreen
+    /// Chromatic step 2: Blue layer (consumes 2-layer sheet + cyan + magenta).
+    ChromaticBlue
+}
+
+/// Returns `true` for the 3 chromatic processes.
+@budget(max_heap_allocs: 0)
+pub fn process_is_chromatic(p: PrintingProcess) -> bool {
+    match p {
+        .ChromaticRed => true,
+        .ChromaticGreen => true,
+        .ChromaticBlue => true,
+        _ => false,
+    }
+}
+
+/// Returns the base print time in ticks (before the `3x` refracted-regular multiplier).
+@budget(max_heap_allocs: 0)
+pub fn process_print_time(p: PrintingProcess, cfg: ExposureConfig, refracted: bool) -> u32 {
+    match p {
+        .BlackAndWhite => if refracted { cfg.print_time_bw * 3u32 } else { cfg.print_time_bw },
+        .Color => if refracted { cfg.print_time_color * 3u32 } else { cfg.print_time_color },
+        _ => cfg.print_time_chromatic,
+    }
+}
+
+/// Returns XP granted when `p` finishes printing.
+@budget(max_heap_allocs: 0)
+pub fn process_xp(p: PrintingProcess, cfg: ExposureConfig) -> u32 {
+    match p {
+        .BlackAndWhite => cfg.xp_bw,
+        .Color => cfg.xp_color,
+        _ => cfg.xp_chromatic,
+    }
+}
+
+/// Returns the bitmask of required dye slots (`bit 0`=C, `1`=M, `2`=Y, `3`=K).
+@budget(max_heap_allocs: 0)
+pub fn process_dye_mask(p: PrintingProcess) -> u8 {
+    match p {
+        .BlackAndWhite => 8u8,             // K
+        .Color => 15u8,                    // C+M+Y+K
+        .ChromaticRed => 2u8 | 4u8,        // M+Y
+        .ChromaticGreen => 1u8 | 4u8,      // C+Y
+        .ChromaticBlue => 1u8 | 2u8,       // C+M
+    }
+}
+
+/// Determines the `PrintingProcess` for `lr`, the selected frame's `exp_type`, and `chromatic_step` (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn lightroom_process(lr: LightroomState, frame_type: ExposureType, chromatic_step: u64) -> PrintingProcess {
+    if lr.refracted && lr.mode == .Chromatic {
+        if chromatic_step == 0u64 { .ChromaticRed }
+        else if chromatic_step == 1u64 { .ChromaticGreen }
+        else { .ChromaticBlue }
+    } else {
+        match frame_type {
+            .BlackAndWhite => .BlackAndWhite,
+            .Color => .Color,
+        }
+    }
+}
+
+/// Returns `true` if `item_hash` is accepted in Lightroom slot `slot` (`0..7`).
+@budget(max_heap_allocs: 0)
+pub fn lightroom_slot_accepts(ids: IdTable, slot: u64, item_hash: u64) -> bool {
+    if item_hash == 0u64 { return false }
+    if slot == LR_FILM { is_developed_film(ids, item_hash) }
+    else if slot == LR_PAPER { item_hash == ids.mc_paper || item_hash == ids.chromatic_sheet }
+    else if slot == LR_CYAN { item_hash == ids.mc_cyan_dye }
+    else if slot == LR_MAGENTA { item_hash == ids.mc_magenta_dye }
+    else if slot == LR_YELLOW { item_hash == ids.mc_yellow_dye }
+    else if slot == LR_BLACK { item_hash == ids.mc_black_dye }
+    else { false } // LR_RESULT is output-only
+}
+
+/// Returns `true` if `item_hash` is accepted in Camera attachment slot `slot` (`0..4`).
+@budget(max_heap_allocs: 0)
+pub fn camera_slot_accepts(ids: IdTable, reg: ExposureRegistries, slot: u64, item_hash: u64) -> bool {
+    if item_hash == 0u64 { return false }
+    if slot == ATT_FILM { is_film_roll(ids, item_hash) }
+    else if slot == ATT_FLASH { item_hash == ids.mc_redstone_lamp }
+    else if slot == ATT_LENS { find_lens_range(reg, item_hash).is_some() }
+    else if slot == ATT_FILTER { find_filter_by_item(reg, item_hash).is_some() }
+    else { false }
+}
+
+/// Returns the matching camera attachment slot index for `item_hash` (for hotswap / shift-click).
+@budget(max_heap_allocs: 0)
+pub fn camera_slot_for_item(ids: IdTable, reg: ExposureRegistries, item_hash: u64) -> Option<u64> {
+    if camera_slot_accepts(ids, reg, ATT_FILM, item_hash) { .Some(ATT_FILM) }
+    else if camera_slot_accepts(ids, reg, ATT_FLASH, item_hash) { .Some(ATT_FLASH) }
+    else if camera_slot_accepts(ids, reg, ATT_LENS, item_hash) { .Some(ATT_LENS) }
+    else if camera_slot_accepts(ids, reg, ATT_FILTER, item_hash) { .Some(ATT_FILTER) }
+    else { .None }
+}
+
+/// Checks whether `lr` has all required dyes for `proc`.
+@budget(max_heap_allocs: 0)
+pub fn lightroom_has_dyes(lr: LightroomState, proc: PrintingProcess) -> bool {
+    let m: u8 = process_dye_mask(proc)
+    if (m & 1u8) != 0u8 && stack_is_empty(lr.slots[LR_CYAN]) { return false }
+    if (m & 2u8) != 0u8 && stack_is_empty(lr.slots[LR_MAGENTA]) { return false }
+    if (m & 4u8) != 0u8 && stack_is_empty(lr.slots[LR_YELLOW]) { return false }
+    if (m & 8u8) != 0u8 && stack_is_empty(lr.slots[LR_BLACK]) { return false }
+    true
+}
+
+/// Checks whether `lr` can output the result of `proc` (`result_stacked_count` is current count when `RESULT` holds `stacked_photographs`).
+@budget(max_heap_allocs: 0)
+pub fn lightroom_can_output(ids: IdTable, lr: LightroomState, proc: PrintingProcess, result_stacked_count: u32, max_stacked: u32) -> bool {
+    let res: StoredStack = lr.slots[LR_RESULT]
+    if stack_is_empty(res) { return true }
+    if process_is_chromatic(proc) { return false }
+    if is_photograph(ids, res.item_hash) { return max_stacked >= 2u32 }
+    if res.item_hash == ids.stacked_photographs { return result_stacked_count < max_stacked }
+    false
+}
+
+/// Checks whether `lr` can start/continue printing (pure check).
+@budget(max_heap_allocs: 0)
+pub fn lightroom_can_print(
+    ids: IdTable,
+    cfg: ExposureConfig,
+    lr: LightroomState,
+    has_selected_frame: bool,
+    frame_type: ExposureType,
+    chromatic_layers: u64,
+    result_stacked_count: u32,
+    effective_light: u8,
+) -> bool {
+    if !has_selected_frame { return false }
+    let paper: StoredStack = lr.slots[LR_PAPER]
+    if stack_is_empty(paper) { return false }
+    let proc: PrintingProcess = lightroom_process(lr, frame_type, chromatic_layers)
+    let paper_ok: bool = if process_is_chromatic(proc) {
+        paper.item_hash == ids.mc_paper || (paper.item_hash == ids.chromatic_sheet && chromatic_layers < 3u64)
+    } else {
+        paper.item_hash == ids.mc_paper
+    }
+    if !paper_ok { return false }
+    if !lightroom_can_output(ids, lr, proc, result_stacked_count, cfg.stacked_photographs_size) { return false }
+    if !lightroom_has_dyes(lr, proc) { return false }
+    effective_light >= cfg.lightroom_light_requirement
+}
+
+/// Deducts 1 paper/sheet and 1 of each required dye from `lr.slots` (call only after `lightroom_can_print`).
+@budget(max_heap_allocs: 0)
+pub fn lightroom_consume_ingredients(mut lr: LightroomState, proc: PrintingProcess) {
+    lr.slots[LR_PAPER] = dec_one(lr.slots[LR_PAPER])
+    let m: u8 = process_dye_mask(proc)
+    if (m & 1u8) != 0u8 { lr.slots[LR_CYAN] = dec_one(lr.slots[LR_CYAN]) }
+    if (m & 2u8) != 0u8 { lr.slots[LR_MAGENTA] = dec_one(lr.slots[LR_MAGENTA]) }
+    if (m & 4u8) != 0u8 { lr.slots[LR_YELLOW] = dec_one(lr.slots[LR_YELLOW]) }
+    if (m & 8u8) != 0u8 { lr.slots[LR_BLACK] = dec_one(lr.slots[LR_BLACK]) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dec_one(s: StoredStack) -> StoredStack {
+    if s.count <= 1u32 { StoredStack.empty() } else { StoredStack { item_hash: s.item_hash, count: s.count - 1u32, meta_id: s.meta_id } }
+}
+
+/// Computes upstream `LightroomBlock.getAnalogOutputSignal` (`0..=15`).
+@budget(max_heap_allocs: 0)
+pub fn lightroom_comparator(ids: IdTable, result: StoredStack, stacked_count: u32, max_stacked: u32) -> u8 {
+    if stack_is_empty(result) { return 0u8 }
+    if result.item_hash == ids.stacked_photographs {
+        let lim: u32 = if max_stacked == 0u32 { 16u32 } else { max_stacked }
+        let v: u32 = (stacked_count * 14u32) / lim + 1u32
+        if v > 15u32 { 15u8 } else { v.to_u8() }
+    } else {
+        1u8
+    }
+}
+
+/// Returns the canonical `26.4.1` blockstate string for a `LightroomState`.
+pub fn lightroom_state_name(facing: u8, printing: bool, refracted: bool) -> str {
+    let f: str = if facing == FACING_SOUTH { "south" }
+        else if facing == FACING_WEST { "west" }
+        else if facing == FACING_EAST { "east" }
+        else { "north" }
+    let p: str = if printing { "true" } else { "false" }
+    let r: str = if refracted { "true" } else { "false" }
+    "exposure:lightroom[facing=$f,printing=$p,refracted=$r]"
+}
+
+// ---------------------------------------------------------------------------
+// Strict-conservation slot-click engine
+// ---------------------------------------------------------------------------
+
+/// Outcome of a single slot click (returns any stack dropped into the world).
+@derive(Copy, Eq)
+pub struct SlotClickOutcome {
+    /// True if any slot or `carried` changed.
+    pub changed: bool
+    /// True if an item was taken from `container[LR_RESULT]` (triggers XP payout in Lightroom).
+    pub took_result: bool
+    /// Stack to drop into the world (empty unless `CLICK_DROP`).
+    pub dropped: StoredStack
+}
+
+@budget(max_heap_allocs: 0)
+priv fn slot_cap_for(ids: IdTable, is_camera: bool, slot: u64, item_hash: u64) -> u32 {
+    if is_camera {
+        return 1u32
+    }
+    if slot == LR_FILM || slot == LR_RESULT {
+        return 1u32
+    }
+    exposure_item_max_stack(ids, item_hash)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cont_accepts(ids: IdTable, reg: ExposureRegistries, is_camera: bool, slot: u64, item_hash: u64) -> bool {
+    if is_camera { camera_slot_accepts(ids, reg, slot, item_hash) }
+    else { lightroom_slot_accepts(ids, slot, item_hash) }
+}
+
+/// Inserts as much of `src` as possible into `inv[0..36]` (skipping `locked_inv_slot`), returning leftover.
+@budget(max_heap_allocs: 0)
+pub fn inv_insert_stack(ids: IdTable, mut inv: [StoredStack], locked_inv_slot: u16, src: StoredStack) -> StoredStack {
+    let rem: StoredStack = src
+    if stack_is_empty(rem) { return StoredStack.empty() }
+    let max_s: u32 = exposure_item_max_stack(ids, rem.item_hash)
+    // Pass 1: merge into matching stacks.
+    let i: u64 = 0u64
+    while i < inv.len() && !stack_is_empty(rem) {
+        if i != locked_inv_slot.to_u64() && stack_same_item_meta(inv[i], rem) && inv[i].count < max_s {
+            let space: u32 = max_s - inv[i].count
+            let take: u32 = if rem.count < space { rem.count } else { space }
+            inv[i].count += take
+            rem.count -= take
+            if rem.count == 0u32 { rem = StoredStack.empty() }
+        }
+        i += 1u64
+    }
+    // Pass 2: empty slots.
+    i = 0u64
+    while i < inv.len() && !stack_is_empty(rem) {
+        if i != locked_inv_slot.to_u64() && stack_is_empty(inv[i]) {
+            let take: u32 = if rem.count < max_s { rem.count } else { max_s }
+            inv[i] = StoredStack { item_hash: rem.item_hash, count: take, meta_id: rem.meta_id }
+            rem.count -= take
+            if rem.count == 0u32 { rem = StoredStack.empty() }
+        }
+        i += 1u64
+    }
+    rem
+}
+
+/// Applies one strictly conserving slot click across `cont` (4 camera or 7 lightroom slots),
+/// `inv` (36 player slots), and `carried`. `locked_inv_slot` (`0xFFFF` if none) can never be
+/// modified, swapped, gathered, or dropped (prevents open-camera/open-album dupes, incl. 1-9 keys).
+@budget(max_heap_allocs: 0)
+pub fn apply_container_click(
+    ids: IdTable,
+    reg: ExposureRegistries,
+    is_camera: bool,
+    mut cont: [StoredStack],
+    mut inv: [StoredStack],
+    mut carried: StoredStack,
+    locked_inv_slot: u16,
+    area: u8,
+    slot_u16: u16,
+    action: u8,
+    aux: u8,
+) -> SlotClickOutcome {
+    let noop: SlotClickOutcome = SlotClickOutcome { changed: false, took_result: false, dropped: StoredStack.empty() }
+    let slot: u64 = slot_u16.to_u64()
+    if area == 0u8 {
+        if slot >= cont.len() { return noop }
+    } else if area == 1u8 {
+        if slot >= inv.len() || slot_u16 == locked_inv_slot { return noop }
+    } else {
+        return noop
+    }
+    let is_out: bool = !is_camera && area == 0u8 && slot == LR_RESULT
+
+    if action == CLICK_DROP {
+        let cur: StoredStack = if area == 0u8 { cont[slot] } else { inv[slot] }
+        if stack_is_empty(cur) { return noop }
+        let drop_n: u32 = if aux != 0u8 { cur.count } else { 1u32 }
+        let dropped: StoredStack = StoredStack { item_hash: cur.item_hash, count: drop_n, meta_id: cur.meta_id }
+        let left: StoredStack = if cur.count <= drop_n { StoredStack.empty() } else { StoredStack { item_hash: cur.item_hash, count: cur.count - drop_n, meta_id: cur.meta_id } }
+        if area == 0u8 { cont[slot] = left } else { inv[slot] = left }
+        return SlotClickOutcome { changed: true, took_result: is_out, dropped: dropped }
+    }
+
+    if action == CLICK_GATHER {
+        if stack_is_empty(carried) { return noop }
+        let max_s: u32 = exposure_item_max_stack(ids, carried.item_hash)
+        if carried.count >= max_s { return noop }
+        let changed: bool = false
+        let i: u64 = 0u64
+        while i < inv.len() && carried.count < max_s {
+            if i != locked_inv_slot.to_u64() && stack_same_item_meta(inv[i], carried) {
+                let space: u32 = max_s - carried.count
+                let take: u32 = if inv[i].count < space { inv[i].count } else { space }
+                carried.count += take
+                inv[i].count -= take
+                if inv[i].count == 0u32 { inv[i] = StoredStack.empty() }
+                changed = true
+            }
+            i += 1u64
+        }
+        return SlotClickOutcome { changed: changed, took_result: false, dropped: StoredStack.empty() }
+    }
+
+    if action == CLICK_HOTBAR_SWAP {
+        if aux >= 9u8 || aux.to_u64() >= inv.len() || aux.to_u16() == locked_inv_slot { return noop }
+        let hb: u64 = aux.to_u64()
+        if area == 1u8 && slot == hb { return noop }
+        let cur: StoredStack = if area == 0u8 { cont[slot] } else { inv[slot] }
+        let other: StoredStack = inv[hb]
+        if stack_is_empty(cur) && stack_is_empty(other) { return noop }
+        if area == 0u8 && !stack_is_empty(other) {
+            if !cont_accepts(ids, reg, is_camera, slot, other.item_hash) { return noop }
+            if other.count > slot_cap_for(ids, is_camera, slot, other.item_hash) { return noop }
+        }
+        if area == 0u8 { cont[slot] = other } else { inv[slot] = other }
+        inv[hb] = cur
+        return SlotClickOutcome { changed: true, took_result: is_out && !stack_is_empty(cur), dropped: StoredStack.empty() }
+    }
+
+    if action == CLICK_QUICK_MOVE {
+        if area == 0u8 {
+            let cur: StoredStack = cont[slot]
+            if stack_is_empty(cur) { return noop }
+            let left: StoredStack = inv_insert_stack(ids, mut inv, locked_inv_slot, cur)
+            if left == cur { return noop }
+            cont[slot] = left
+            return SlotClickOutcome { changed: true, took_result: is_out, dropped: StoredStack.empty() }
+        } else {
+            let cur: StoredStack = inv[slot]
+            if stack_is_empty(cur) { return noop }
+            let rem: StoredStack = cur
+            let i: u64 = 0u64
+            while i < cont.len() && !stack_is_empty(rem) {
+                if cont_accepts(ids, reg, is_camera, i, rem.item_hash) {
+                    let cap: u32 = slot_cap_for(ids, is_camera, i, rem.item_hash)
+                    if stack_is_empty(cont[i]) {
+                        let take: u32 = if rem.count < cap { rem.count } else { cap }
+                        cont[i] = StoredStack { item_hash: rem.item_hash, count: take, meta_id: rem.meta_id }
+                        rem.count -= take
+                        if rem.count == 0u32 { rem = StoredStack.empty() }
+                    } else if stack_same_item_meta(cont[i], rem) && cont[i].count < cap {
+                        let space: u32 = cap - cont[i].count
+                        let take: u32 = if rem.count < space { rem.count } else { space }
+                        cont[i].count += take
+                        rem.count -= take
+                        if rem.count == 0u32 { rem = StoredStack.empty() }
+                    }
+                }
+                i += 1u64
+            }
+            if rem == cur { return noop }
+            inv[slot] = rem
+            return SlotClickOutcome { changed: true, took_result: false, dropped: StoredStack.empty() }
+        }
+    }
+
+    let cur: StoredStack = if area == 0u8 { cont[slot] } else { inv[slot] }
+    if action == CLICK_PRIMARY {
+        if stack_is_empty(carried) {
+            if stack_is_empty(cur) { return noop }
+            carried = cur
+            if area == 0u8 { cont[slot] = StoredStack.empty() } else { inv[slot] = StoredStack.empty() }
+            return SlotClickOutcome { changed: true, took_result: is_out, dropped: StoredStack.empty() }
+        }
+        // Output-only slot: allow picking up matching item into carried, never inserting.
+        if is_out {
+            if stack_same_item_meta(cur, carried) {
+                let max_s: u32 = exposure_item_max_stack(ids, carried.item_hash)
+                if carried.count + cur.count <= max_s {
+                    carried.count += cur.count
+                    cont[slot] = StoredStack.empty()
+                    return SlotClickOutcome { changed: true, took_result: true, dropped: StoredStack.empty() }
+                }
+            }
+            return noop
+        }
+        if area == 0u8 && !cont_accepts(ids, reg, is_camera, slot, carried.item_hash) {
+            return noop
+        }
+        let cap: u32 = if area == 0u8 { slot_cap_for(ids, is_camera, slot, carried.item_hash) } else { exposure_item_max_stack(ids, carried.item_hash) }
+        if stack_is_empty(cur) {
+            let take: u32 = if carried.count < cap { carried.count } else { cap }
+            let placed: StoredStack = StoredStack { item_hash: carried.item_hash, count: take, meta_id: carried.meta_id }
+            if area == 0u8 { cont[slot] = placed } else { inv[slot] = placed }
+            carried = if carried.count <= take { StoredStack.empty() } else { StoredStack { item_hash: carried.item_hash, count: carried.count - take, meta_id: carried.meta_id } }
+            return SlotClickOutcome { changed: true, took_result: false, dropped: StoredStack.empty() }
+        }
+        if stack_same_item_meta(cur, carried) {
+            if cur.count >= cap { return noop }
+            let space: u32 = cap - cur.count
+            let take: u32 = if carried.count < space { carried.count } else { space }
+            let next: StoredStack = StoredStack { item_hash: cur.item_hash, count: cur.count + take, meta_id: cur.meta_id }
+            if area == 0u8 { cont[slot] = next } else { inv[slot] = next }
+            carried = if carried.count <= take { StoredStack.empty() } else { StoredStack { item_hash: carried.item_hash, count: carried.count - take, meta_id: carried.meta_id } }
+            return SlotClickOutcome { changed: true, took_result: false, dropped: StoredStack.empty() }
+        }
+        // Swap (only if carried fits in target slot cap).
+        if carried.count > cap { return noop }
+        if area == 0u8 { cont[slot] = carried } else { inv[slot] = carried }
+        carried = cur
+        return SlotClickOutcome { changed: true, took_result: false, dropped: StoredStack.empty() }
+    }
+
+    if action == CLICK_SECONDARY {
+        if stack_is_empty(carried) {
+            if stack_is_empty(cur) { return noop }
+            let take: u32 = (cur.count + 1u32) / 2u32
+            carried = StoredStack { item_hash: cur.item_hash, count: take, meta_id: cur.meta_id }
+            let left: StoredStack = if cur.count <= take { StoredStack.empty() } else { StoredStack { item_hash: cur.item_hash, count: cur.count - take, meta_id: cur.meta_id } }
+            if area == 0u8 { cont[slot] = left } else { inv[slot] = left }
+            return SlotClickOutcome { changed: true, took_result: is_out, dropped: StoredStack.empty() }
+        }
+        if is_out { return noop }
+        if area == 0u8 && !cont_accepts(ids, reg, is_camera, slot, carried.item_hash) { return noop }
+        let cap: u32 = if area == 0u8 { slot_cap_for(ids, is_camera, slot, carried.item_hash) } else { exposure_item_max_stack(ids, carried.item_hash) }
+        if stack_is_empty(cur) {
+            let placed: StoredStack = StoredStack { item_hash: carried.item_hash, count: 1u32, meta_id: carried.meta_id }
+            if area == 0u8 { cont[slot] = placed } else { inv[slot] = placed }
+            carried = dec_one(carried)
+            return SlotClickOutcome { changed: true, took_result: false, dropped: StoredStack.empty() }
+        }
+        if stack_same_item_meta(cur, carried) && cur.count < cap {
+            let next: StoredStack = StoredStack { item_hash: cur.item_hash, count: cur.count + 1u32, meta_id: cur.meta_id }
+            if area == 0u8 { cont[slot] = next } else { inv[slot] = next }
+            carried = dec_one(carried)
+            return SlotClickOutcome { changed: true, took_result: false, dropped: StoredStack.empty() }
+        }
+        return noop
+    }
+
+    noop
+}

@@ -1,0 +1,32 @@
+{
+  "parent": "exposure:adventure/exposure",
+  "criteria": {
+    "take_selfie": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "selfie"
+      }
+    }
+  },
+  "display": {
+    "frame": "task",
+    "hidden": false,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "minecraft:player_head"
+    },
+    "title": {
+      "translate": "advancement.exposure.spotlight.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.spotlight.description"
+    }
+  },
+  "requirements": [
+    [
+      "take_selfie"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

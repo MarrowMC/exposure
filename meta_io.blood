@@ -1,0 +1,326 @@
+namespace exposure
+
+// Host `MCP1` component read/write helpers for `exposure` items.
+// Uses `WorldRead.component_read` / `component_export`, `WorldWrite.component_merge`,
+// and `WorldWrite.component_intern_snbt` (for `26.4.1` `minecraft:custom_model_data`).
+
+/// Invalid `meta_id` sentinel returned by Marrow host component ops.
+pub const META_INVALID: u32 = 0xFFFF_FFFFu32
+
+/// Reads a single `MCP1` component payload from `meta_id`, returning `.None` if absent/invalid.
+pub fn read_comp_bytes(meta_id: u32, key: str) -> Option<Vec<u8>> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_INVALID { return .None }
+    let kh: u64 = std.hash.xxh64(key, 0u64)
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.WorldRead.component_read(meta_id, kh, mut probe)
+    if need <= 0i64 || need.to_u64() > MAX_MCP1_BYTES { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_read(meta_id, kh, mut buf.view_of_mut())
+    if got != need { return .None }
+    .Some(move buf)
+}
+
+/// Exports the full canonical `MCP1` patch for `meta_id` (empty `Vec` when `meta_id == 0`).
+pub fn export_meta_bytes(meta_id: u32) -> Vec<u8> needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_INVALID { return Vec.new<u8>() }
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.WorldRead.component_export(meta_id, mut probe)
+    if need <= 0i64 || need.to_u64() > MAX_MCP1_BYTES { return Vec.new<u8>() }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.WorldRead.component_export(meta_id, mut buf.view_of_mut())
+    if got != need { return Vec.new<u8>() }
+    buf
+}
+
+/// Reads plain `minecraft:custom_name` text from `(item_hash, meta_id)`.
+pub fn read_custom_name(item_hash: u64, meta_id: u32) -> str needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_INVALID { return "" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u32 = marrow.WorldRead.item_text_for(item_hash, meta_id, marrow.ITEM_TEXT_CUSTOM_NAME, 0u32, mut buf)
+    if n > 0u32 && n <= 512u32 {
+        return try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+    }
+    if read_comp_bytes(meta_id, COMP_MC_CUSTOM_NAME) is .Some(raw) {
+        if !raw.is_empty() && raw[0u64] != 0u8 {
+            return try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => "" }
+        }
+    }
+    ""
+}
+
+/// Reads `minecraft:damage` (default `0`) and `minecraft:max_damage` (default `fallback_max`).
+pub fn read_item_damage(meta_id: u32, fallback_max: i32) -> (i32, i32) needs { marrow.WorldRead } {
+    let dmg: i32 = match read_comp_bytes(meta_id, COMP_MC_DAMAGE) {
+        .Some(b) => if b.len() == 4u64 { wire.get_i32_le(b.view_of(), 0u64) } else { 0i32 },
+        .None => 0i32,
+    }
+    let md: i32 = match read_comp_bytes(meta_id, COMP_MC_MAX_DAMAGE) {
+        .Some(b) => if b.len() == 4u64 { wire.get_i32_le(b.view_of(), 0u64) } else { fallback_max },
+        .None => fallback_max,
+    }
+    (if dmg < 0i32 { 0i32 } else { dmg }, if md > 0i32 { md } else { fallback_max })
+}
+
+/// Reads and classifies `minecraft:potion_contents` from `meta_id`.
+pub fn read_potion_kind(meta_id: u32) -> PotionKind needs { marrow.WorldRead } {
+    match read_comp_bytes(meta_id, COMP_MC_POTION_CONTENTS) {
+        .Some(raw) => classify_potion_payload(raw.view_of()),
+        .None => .Other,
+    }
+}
+
+priv fn merge_patch(base_meta: u32, p: component.ComponentPatch) -> u32 needs { marrow.WorldWrite } {
+    let raw: Vec<u8> = component.encode_patch(p)
+    if raw.is_empty() || raw.len() > MAX_MCP1_BYTES { return base_meta }
+    let base: u32 = if base_meta == META_INVALID { 0u32 } else { base_meta }
+    let out: u32 = marrow.WorldWrite.component_merge(base, raw.view_of())
+    if out == META_INVALID { base } else { out }
+}
+
+priv fn apply_cmd_snbt(base_meta: u32, snbt: str) -> u32 needs { marrow.WorldWrite } {
+    let base: u32 = if base_meta == META_INVALID { 0u32 } else { base_meta }
+    let out: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    if out == META_INVALID || out == 0u32 { base } else { out }
+}
+
+/// Reads `FilmData` from `meta_id` (or returns defaults for `item_hash`).
+pub fn read_film_data(ids: IdTable, item_hash: u64, meta_id: u32, default_size: u32) -> FilmData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_FILM) is .Some(raw) {
+        if decode_film(raw.view_of()) is .Some(fd) {
+            return fd
+        }
+    }
+    film_data_default(ids, item_hash, default_size)
+}
+
+/// Writes `FilmData` (plus `MITD` fill-bar keys) onto `base_meta`.
+pub fn write_film_meta(base_meta: u32, d: FilmData) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_film(d)
+    p.set_key(COMP_FILM, enc.view_of())
+    let bv: Vec<u8> = component.encode_i32_payload(d.frames.len().to_i32())
+    let bm: Vec<u8> = component.encode_i32_payload(d.max_frames.to_i32())
+    p.set_key(COMP_BAR_VAL, bv.view_of())
+    p.set_key(COMP_BAR_MAX, bm.view_of())
+    merge_patch(base_meta, p)
+}
+
+/// Reads `CameraBlob` from `meta_id` (re-interning embedded attachment `MCP1` blobs when writing is available).
+pub fn read_camera_data_ro(meta_id: u32) -> CameraData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_CAMERA) is .Some(raw) {
+        if decode_camera_blob(raw.view_of()) is .Some(cb) {
+            return cb.data
+        }
+    }
+    CameraData.default()
+}
+
+/// Reads `CameraData` and re-interns any embedded attachment `MCP1` payloads so `meta_id`s stay valid after reload.
+pub fn read_camera_data_hydrated(meta_id: u32) -> CameraData needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(raw) = read_comp_bytes(meta_id, COMP_CAMERA) else { return CameraData.default() }
+    let .Some(cb) = decode_camera_blob(raw.view_of()) else { return CameraData.default() }
+    let d: CameraData = cb.data
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !stack_is_empty(d.attachments[i]) && i < cb.att_mcp1.len() && !cb.att_mcp1[i].is_empty() {
+            let re: u32 = marrow.WorldWrite.component_merge(0u32, cb.att_mcp1[i].view_of())
+            if re != META_INVALID {
+                d.attachments[i].meta_id = re
+            }
+        }
+        i += 1u64
+    }
+    d
+}
+
+/// Writes `CameraData` (with embedded attachment `MCP1` blobs, optional `MITD` film bar, and `custom_model_data`).
+pub fn write_camera_meta(
+    ids: IdTable,
+    reg: ExposureRegistries,
+    cfg: ExposureConfig,
+    base_meta: u32,
+    d: CameraData,
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if !stack_is_empty(d.attachments[i]) && d.attachments[i].meta_id != 0u32 {
+            let ex: Vec<u8> = export_meta_bytes(d.attachments[i].meta_id)
+            if ex.len() <= 16_384u64 { blobs.push(move ex) } else { blobs.push(Vec.new<u8>()) }
+        } else {
+            blobs.push(Vec.new<u8>())
+        }
+        i += 1u64
+    }
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_camera_blob(d, blobs.view_of())
+    p.set_key(COMP_CAMERA, enc.view_of())
+
+    let film_st: StoredStack = d.attachments[ATT_FILM]
+    if cfg.camera_shows_film_bar && !stack_is_empty(film_st) {
+        let fd: FilmData = read_film_data(ids, film_st.item_hash, film_st.meta_id, cfg.default_frame_size)
+        let bv: Vec<u8> = component.encode_i32_payload(fd.frames.len().to_i32())
+        let bm: Vec<u8> = component.encode_i32_payload(fd.max_frames.to_i32())
+        let rgb: u32 = if fd.exp_type == .Color { BAR_RGB_COLOR } else { BAR_RGB_BW }
+        let bc: Vec<u8> = component.encode_i32_payload(rgb.to_i32())
+        p.set_key(COMP_BAR_VAL, bv.view_of())
+        p.set_key(COMP_BAR_MAX, bm.view_of())
+        p.set_key(COMP_BAR_COLOR, bc.view_of())
+    } else {
+        let z: Vec<u8> = component.encode_i32_payload(0i32)
+        p.set_key(COMP_BAR_VAL, z.view_of())
+    }
+    let mid: u32 = merge_patch(base_meta, p)
+
+    let tint: u32 = match find_filter_by_item(reg, d.attachments[ATT_FILTER].item_hash) {
+        .Some(fi) => reg.filters[fi].tint_argb,
+        .None => 0xFFFF_FFFFu32,
+    }
+    let snbt: str = camera_cmd_snbt(
+        d.gold,
+        d.active,
+        d.selfie,
+        !stack_is_empty(d.attachments[ATT_LENS]),
+        !stack_is_empty(d.attachments[ATT_FLASH]),
+        tint,
+    )
+    apply_cmd_snbt(mid, snbt)
+}
+
+/// Reads `PhotographData` from `meta_id`.
+pub fn read_photo_data(meta_id: u32) -> PhotographData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_PHOTOGRAPH) is .Some(raw) {
+        if decode_photograph(raw.view_of()) is .Some(pd) {
+            return pd
+        }
+    }
+    PhotographData.empty()
+}
+
+/// Writes `PhotographData` (and optional `custom_name`) onto `base_meta`.
+pub fn write_photo_meta(base_meta: u32, d: PhotographData, custom_name: str) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_photograph(d)
+    p.set_key(COMP_PHOTOGRAPH, enc.view_of())
+    if !custom_name.is_empty() {
+        let nb: Vec<u8> = std.bytes.of_str(custom_name)
+        p.set_key(COMP_MC_CUSTOM_NAME, nb.view_of())
+    }
+    merge_patch(base_meta, p)
+}
+
+/// Reads `StackedPhotosData` from `meta_id`.
+pub fn read_stacked_data(meta_id: u32) -> StackedPhotosData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_STACKED) is .Some(raw) {
+        if decode_stacked(raw.view_of()) is .Some(sd) {
+            return sd
+        }
+    }
+    StackedPhotosData { items: Vec.new<StackedPhotoEntry>() }
+}
+
+/// Writes `StackedPhotosData` + `custom_model_data` count float.
+pub fn write_stacked_meta(base_meta: u32, d: StackedPhotosData) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_stacked(d)
+    p.set_key(COMP_STACKED, enc.view_of())
+    let mid: u32 = merge_patch(base_meta, p)
+    apply_cmd_snbt(mid, float_cmd_snbt(d.items.len().to_u32()))
+}
+
+/// Reads `ChromaticSheetData` from `meta_id`.
+pub fn read_chromatic_data(meta_id: u32) -> ChromaticSheetData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_CHROMATIC) is .Some(raw) {
+        if decode_chromatic(raw.view_of()) is .Some(cd) {
+            return cd
+        }
+    }
+    ChromaticSheetData { layers: Vec.new<Frame>() }
+}
+
+/// Writes `ChromaticSheetData` + `custom_model_data` layer-count float.
+pub fn write_chromatic_meta(base_meta: u32, d: ChromaticSheetData) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_chromatic(d)
+    p.set_key(COMP_CHROMATIC, enc.view_of())
+    let mid: u32 = merge_patch(base_meta, p)
+    apply_cmd_snbt(mid, float_cmd_snbt(d.layers.len().to_u32()))
+}
+
+/// Reads `AlbumData` from `meta_id`.
+pub fn read_album_data(meta_id: u32) -> AlbumData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_ALBUM) is .Some(raw) {
+        if decode_album(raw.view_of()) is .Some(ad) {
+            return ad
+        }
+    }
+    AlbumData.empty()
+}
+
+/// Writes `AlbumData` + `custom_model_data` photo-count float.
+pub fn write_album_meta(base_meta: u32, d: AlbumData) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_album(d)
+    p.set_key(COMP_ALBUM, enc.view_of())
+    let mid: u32 = merge_patch(base_meta, p)
+    apply_cmd_snbt(mid, float_cmd_snbt(album_photo_count(d.pages.view_of())))
+}
+
+/// Reads `SignedAlbumData` from `meta_id`.
+pub fn read_signed_album_data(meta_id: u32) -> SignedAlbumData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_SIGNED_ALBUM) is .Some(raw) {
+        if decode_signed_album(raw.view_of()) is .Some(sd) {
+            return sd
+        }
+    }
+    SignedAlbumData { title: "", author: "", pages: Vec.new<AlbumPage>() }
+}
+
+/// Writes `SignedAlbumData` + `COMP_FOIL` glint flag.
+pub fn write_signed_album_meta(d: SignedAlbumData, glint: bool) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_signed_album(d)
+    p.set_key(COMP_SIGNED_ALBUM, enc.view_of())
+    let fv: Vec<u8> = component.encode_i32_payload(if glint { 1i32 } else { 0i32 })
+    p.set_key(COMP_FOIL, fv.view_of())
+    merge_patch(0u32, p)
+}
+
+/// Reads `ProjectorData` from `meta_id`.
+pub fn read_projector_data(meta_id: u32) -> ProjectorData needs { marrow.WorldRead } {
+    if read_comp_bytes(meta_id, COMP_PROJECTOR) is .Some(raw) {
+        if decode_projector(raw.view_of()) is .Some(pd) {
+            return pd
+        }
+    }
+    ProjectorData.default()
+}
+
+/// Writes `ProjectorData` onto `base_meta`.
+pub fn write_projector_meta(base_meta: u32, d: ProjectorData) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enc: Vec<u8> = encode_projector(d)
+    p.set_key(COMP_PROJECTOR, enc.view_of())
+    merge_patch(base_meta, p)
+}
+
+/// Sets or clears `minecraft:custom_name` on `base_meta`.
+pub fn write_custom_name_meta(base_meta: u32, name: str) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let clean: str = sanitize_text(name.trim(), MAX_RENAME_BYTES, false)
+    if clean.is_empty() {
+        p.remove_key(COMP_MC_CUSTOM_NAME)
+    } else {
+        let nb: Vec<u8> = std.bytes.of_str(clean)
+        p.set_key(COMP_MC_CUSTOM_NAME, nb.view_of())
+    }
+    merge_patch(base_meta, p)
+}
+
+/// Writes `minecraft:damage` onto `base_meta` (for `PhotographAgingRecipe` brush wear).
+pub fn write_damage_meta(base_meta: u32, damage: i32) -> u32 needs { marrow.WorldWrite } {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let dv: Vec<u8> = component.encode_i32_payload(damage)
+    p.set_key(COMP_MC_DAMAGE, dv.view_of())
+    merge_patch(base_meta, p)
+}

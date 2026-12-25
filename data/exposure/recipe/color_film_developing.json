@@ -1,0 +1,19 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "exposure:color_film_developing",
+  "category": "misc",
+  "pattern": [
+    "FA",
+    "TM"
+  ],
+  "key": {
+    "F": "#exposure:color_film_rolls",
+    "A": "minecraft:potion",
+    "T": "minecraft:potion",
+    "M": "minecraft:potion"
+  },
+  "result": {
+    "id": "exposure:developed_color_film",
+    "count": 1
+  }
+}

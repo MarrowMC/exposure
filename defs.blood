@@ -1,0 +1,321 @@
+namespace exposure
+
+// Declarative `MCNT` content registration for `exposure`:
+// - 2 blocks (`lightroom`, `flash`) + 2 custom boolean state props (`printing`, `refracted`)
+// - 19 items (16 in `exposure:exposure` creative tab, 3 hidden) + `MITD` fill bars & `MITX` extras
+// - 3 non-living entities (`photograph_frame`, `glass_photograph_frame`, `camera_stand`)
+// - 36 sound events (matching `assets/exposure/sounds.json`)
+// - 3 custom stats (`MCST`)
+// - 4 custom advancement criterion triggers (`MCRT`)
+// - 1 keybind (`exposure:camera_controls`, default unbound, falls back to Sneak)
+// - 1 creative tab (`exposure:exposure`, icon `exposure:camera`, linked by `id_hash`)
+
+/// `MapColor.COLOR_BROWN` (`0xFF664C33`).
+priv const MAP_COLOR_BROWN: u32 = 0xFF66_4C33u32
+
+priv fn make_bool_prop() -> content.StatePropSpec {
+    content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_BOOL,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val: 0u16,
+    }
+}
+
+priv fn make_item_def(max_stack: u16, flags: u32, model_id: u32, hidden: bool) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: max_stack,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category: content.ITEM_PLAIN,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags: flags,
+        block_id: 0u32,
+        model_id: model_id,
+        tab_id: if hidden { content.CREATIVE_TAB_HIDDEN } else { content.CREATIVE_TAB_UNASSIGNED },
+    }
+}
+
+priv fn make_block_item_def(block_ord: u32, model_id: u32) -> content.ItemDef {
+    let d: content.ItemDef = make_item_def(64u16, 0u32, model_id, false)
+    d.category = content.ITEM_BLOCK_ITEM
+    d.block_id = block_ord
+    d
+}
+
+priv fn make_sound_def() -> content.SoundDef {
+    content.SoundDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        subtitle_off: 0u32,
+        subtitle_len: 0u32,
+        volume: 1.0f32,
+        pitch: 1.0f32,
+        range: 16.0f32,
+        flags: 0u32,
+    }
+}
+
+priv fn add_snd(mut pack: content.ContentPackBuilder, path: str, subtitle: str) {
+    pack.add_sound(EXP_NS, path, subtitle, make_sound_def())
+}
+
+priv fn make_plain_entity(w: f32, h: f32, eye_h: f32, interval: u8, flags: u32, model_id: u32) -> content.EntityDef {
+    content.EntityDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        width: w,
+        height: h,
+        eye_height: eye_h,
+        max_hp: 1.0f32,
+        move_speed: 0.0f32,
+        attack_dmg: 0.0f32,
+        armor: 0.0f32,
+        tracking_range: 10u16,
+        update_interval: interval,
+        spawn_group: content.SPAWN_MISC,
+        flags: flags,
+        model_id: model_id,
+    }
+}
+
+/// Registers all `exposure` blocks, items, entities, sounds, stats, triggers, keybinds, and creative tab.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // 1. Custom blockstate properties for `exposure:lightroom`.
+    pack.add_state_prop(EXP_NS, "printing", "", make_bool_prop())
+    pack.add_state_prop(EXP_NS, "refracted", "", make_bool_prop())
+    let lr_props: [u64; 2] = [
+        content.id_hash(EXP_NS, "printing"),
+        content.id_hash(EXP_NS, "refracted"),
+    ]
+
+    // 2. Blocks (2).
+    // `exposure:lightroom`: horizontal facing, printing, refracted, wood sound, 2.5 hardness, axe, comparator, neighbor event.
+    pack.add_block(EXP_NS, "lightroom", content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: 2.5f32,
+        blast_res: 2.5f32,
+        light_level: 0u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: content.TOOL_AXE,
+        render_layer: content.RENDER_SOLID,
+        flags: content.BLK_OPAQUE | content.BLK_HAS_COMPARATOR,
+        state_bits: content.STATE_FACING,
+        model_id: 1u32,
+        loot_table_id: 0u32,
+        map_color: MAP_COLOR_BROWN,
+    })
+    let _: bool = pack.set_block_sound(EXP_NS, "lightroom", .Wood)
+    let _: bool = pack.set_block_state_props(EXP_NS, "lightroom", lr_props)
+    let lr_ex: content.BlockExtras = content.block_extras_default()
+    lr_ex.flags = content.MBLX_NEIGHBOR_EVENT
+    let _: bool = pack.set_block_extras(EXP_NS, "lightroom", lr_ex)
+
+    // `exposure:flash`: invisible, replaceable, non-colliding, waterloggable, light level 15, unbreakable, 8-tick lifetime.
+    pack.add_block(EXP_NS, "flash", content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: -1.0f32,
+        blast_res: 3600000.8f32,
+        light_level: 15u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: 0u16,
+        render_layer: content.RENDER_CUTOUT,
+        flags: content.BLK_AIR
+            | content.BLK_NO_COLLISION
+            | content.BLK_REPLACEABLE
+            | content.BLK_WATERLOGGABLE
+            | content.BLK_NO_SUFFOCATE
+            | content.BLK_NO_REDSTONE_CONDUCT,
+        state_bits: content.STATE_WATERLOGGED,
+        model_id: 2u32,
+        loot_table_id: 0u32,
+        map_color: 0u32,
+    })
+    let fl_ex: content.BlockExtras = content.block_extras_default()
+    fl_ex.flags = content.MBLX_PROPAGATES_SKYLIGHT
+    let _: bool = pack.set_block_extras(EXP_NS, "flash", fl_ex)
+
+    // 3. Items (19 total: 16 in `exposure:exposure` tab in exact upstream order, 3 hidden).
+    let use_c: u32 = content.ITEM_CONSUME_USE_CLIENT
+    let use_on: u32 = content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_ON_CLIENT
+
+    pack.add_item_in_tab(EXP_NS, "camera", make_item_def(1u16, use_c | content.ITEM_NO_CONTAINER_WHEN_META, 1u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "camera_stand", make_item_def(64u16, use_on, 2u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "black_and_white_film", make_item_def(16u16, use_c, 3u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "color_film", make_item_def(16u16, use_c, 4u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "high_sensitivity_black_and_white_film", make_item_def(16u16, use_c, 5u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "high_sensitivity_color_film", make_item_def(16u16, use_c, 6u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "developed_black_and_white_film", make_item_def(1u16, 0u32, 7u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "developed_color_film", make_item_def(1u16, 0u32, 8u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "photograph", make_item_def(1u16, use_c, 9u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "aged_photograph", make_item_def(1u16, use_c, 10u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "stacked_photographs", make_item_def(1u16, use_c, 11u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "album", make_item_def(1u16, use_c, 12u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "photograph_frame", make_item_def(64u16, use_on, 13u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "glass_photograph_frame", make_item_def(64u16, use_on, 14u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "interplanar_projector", make_item_def(64u16, 0u32, 15u32, false), EXP_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(EXP_NS, "lightroom", make_block_item_def(1u32, 16u32), EXP_NS, CREATIVE_TAB_PATH)
+
+    // 3 hidden items (obtainable via gameplay/printing/signing/error, not in creative tab upstream).
+    pack.add_item(EXP_NS, "chromatic_sheet", make_item_def(1u16, use_c, 17u32, true))
+    pack.add_item(EXP_NS, "signed_album", make_item_def(1u16, use_c, 18u32, true))
+    pack.add_item(EXP_NS, "broken_interplanar_projector", make_item_def(64u16, 0u32, 19u32, true))
+
+    // `MITX`: suppress re-equip bobbing on `camera` and `album` when state components update.
+    let no_reequip: content.ItemExtras = content.item_extras_empty()
+    no_reequip.flags = content.MITX_FLAG_NO_REEQUIP_ANIM
+    let _: bool = pack.set_item_extras(EXP_NS, "camera", no_reequip)
+    let no_reequip2: content.ItemExtras = content.item_extras_empty()
+    no_reequip2.flags = content.MITX_FLAG_NO_REEQUIP_ANIM
+    let _: bool = pack.set_item_extras(EXP_NS, "album", no_reequip2)
+
+    // `MITD`: film-roll exposure progress bars (visible when `value > 0`, rounded 13px width).
+    let _: bool = pack.set_item_bar(EXP_NS, "black_and_white_film", COMP_BAR_VAL, COMP_BAR_MAX, 16u32, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, BAR_RGB_BW, content.BAR_FLAG_ROUND_WIDTH)
+    let _: bool = pack.set_item_bar(EXP_NS, "high_sensitivity_black_and_white_film", COMP_BAR_VAL, COMP_BAR_MAX, 16u32, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, BAR_RGB_BW, content.BAR_FLAG_ROUND_WIDTH)
+    let _: bool = pack.set_item_bar(EXP_NS, "color_film", COMP_BAR_VAL, COMP_BAR_MAX, 16u32, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, BAR_RGB_COLOR, content.BAR_FLAG_ROUND_WIDTH)
+    let _: bool = pack.set_item_bar(EXP_NS, "high_sensitivity_color_film", COMP_BAR_VAL, COMP_BAR_MAX, 16u32, content.BAR_VIS_NON_EMPTY, content.BAR_COLOR_FIXED_RGB, BAR_RGB_COLOR, content.BAR_FLAG_ROUND_WIDTH)
+    // Optional camera film bar (populated when `camera_shows_film_bar` is enabled and film is loaded).
+    let _: bool = pack.set_item_bar_def(EXP_NS, "camera", content.ItemBarDef {
+        value_key: COMP_BAR_VAL,
+        max_key: COMP_BAR_MAX,
+        color_key: COMP_BAR_COLOR,
+        default_max: 16u64,
+        vis_mode: content.BAR_VIS_NON_EMPTY,
+        color_mode: content.BAR_COLOR_FROM_CUSTOM_DATA,
+        fixed_rgb: BAR_RGB_BW,
+        flags: content.BAR_FLAG_ROUND_WIDTH,
+    })
+    // Dynamic glint on `signed_album` (driven by `COMP_FOIL` so `signed_album_glint` config controls it).
+    let _: bool = pack.set_item_bar(EXP_NS, "signed_album", COMP_FOIL, "", 1u32, content.BAR_VIS_NONE, content.BAR_COLOR_FIXED_RGB, 0u32, content.BAR_FLAG_FOIL_WHEN_POSITIVE)
+
+    // 4. Entities (3 non-living `MarrowPlainEntity` registrations; note GAP-EXP-05 for
+    //    `HangingEntity` dynamic 1x1/2x2/3x3 6-way AABB and `hurtServer` -> `HOOK_COMBAT_DAMAGE`).
+    //    Keep `ENT_NO_PHYSICS` unset so `isPickable()` is `true` for `HOOK_ENTITY_INTERACT`!
+    //    Keep `ENT_INVULNERABLE` set on `MarrowPlainEntity` until GAP-EXP-05 lands so punching
+    //    cannot silently `discard()` and void a mounted photograph or camera without firing a hook.
+    //    NOTE (GAP-EXP-00): On snap-bb690a97, Mc264FluidsClient.registerPlainEntityRenderers:125
+    //    registers the non-capturing singleton lambda `NoopRenderer::new` for every ENT_NON_LIVING
+    //    type, crashing MappedRegistry.register on the 2nd ENT_NON_LIVING entity at bootstrap.
+    //    Until GAP-EXP-00 lands, only `photograph_frame` carries ENT_NON_LIVING so the working
+    //    slice boots; restore ENT_NON_LIVING on all 3 (plus ENT_BASE_HANGING from GAP-EXP-05)
+    //    before tagging v0.0.1. Anchors are respawned 1:1 from SAVE_KEY_WORLD (no ENT_SAVEABLE dupes).
+    let frame_flags: u32 = content.ENT_NON_LIVING | content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_INVULNERABLE
+    let glass_flags: u32 = content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_INVULNERABLE
+    pack.add_entity(EXP_NS, "photograph_frame", make_plain_entity(0.75f32, 0.75f32, 0.0f32, 20u8, frame_flags, 1u32))
+    pack.add_entity(EXP_NS, "glass_photograph_frame", make_plain_entity(0.75f32, 0.75f32, 0.0f32, 20u8, glass_flags, 2u32))
+    let stand_flags: u32 = content.ENT_NO_GRAVITY | content.ENT_SUMMONABLE | content.ENT_INVULNERABLE
+    pack.add_entity(EXP_NS, "camera_stand", make_plain_entity(0.7f32, 1.6f32, 1.40625f32, 3u8, stand_flags, 3u32))
+
+    // 5. Sound events (36, matching `assets/exposure/sounds.json`).
+    add_snd(mut pack, SND_VIEWFINDER_OPEN, "subtitle.exposure.camera.viewfinder_open")
+    add_snd(mut pack, SND_VIEWFINDER_CLOSE, "subtitle.exposure.camera.viewfinder_close")
+    add_snd(mut pack, SND_SHUTTER_OPEN, "subtitle.exposure.camera.shutter")
+    add_snd(mut pack, SND_SHUTTER_CLOSE, "subtitle.exposure.camera.shutter")
+    add_snd(mut pack, SND_SHUTTER_TICKING, "")
+    add_snd(mut pack, SND_FILM_ADVANCE, "subtitle.exposure.camera.film_advance")
+    add_snd(mut pack, SND_FILM_ADVANCE_LAST, "subtitle.exposure.camera.film_advance_last")
+    add_snd(mut pack, SND_FILM_REMOVED, "")
+    add_snd(mut pack, SND_CAMERA_GENERIC_CLICK, "")
+    add_snd(mut pack, SND_CAMERA_BUTTON_CLICK, "subtitle.exposure.camera.button_click")
+    add_snd(mut pack, SND_CAMERA_RELEASE_CLICK, "subtitle.exposure.camera.release_button_click")
+    add_snd(mut pack, SND_CAMERA_DIAL_CLICK, "subtitle.exposure.camera.dial_click")
+    add_snd(mut pack, SND_CAMERA_LENS_RING_CLICK, "")
+    add_snd(mut pack, SND_CAMERA_TIMER_TICK, "subtitle.exposure.camera.timer")
+    add_snd(mut pack, SND_LENS_INSERT, "")
+    add_snd(mut pack, SND_LENS_REMOVE, "")
+    add_snd(mut pack, SND_FILTER_INSERT, "")
+    add_snd(mut pack, SND_FILTER_REMOVE, "")
+    add_snd(mut pack, SND_FLASH, "subtitle.exposure.camera.flash")
+    add_snd(mut pack, SND_INTERPLANAR_PROJECT, "subtitle.exposure.interplanar_projector.project")
+    add_snd(mut pack, SND_PHOTO_PLACE, "subtitle.exposure.photograph.place")
+    add_snd(mut pack, SND_PHOTO_BREAK, "subtitle.exposure.photograph.break")
+    add_snd(mut pack, SND_PHOTO_RUSTLE, "subtitle.exposure.photograph.rustle")
+    add_snd(mut pack, SND_FRAME_PLACE, "subtitle.exposure.photograph_frame.place")
+    add_snd(mut pack, SND_FRAME_BREAK, "subtitle.exposure.photograph_frame.break")
+    add_snd(mut pack, SND_FRAME_ADD_ITEM, "subtitle.exposure.photograph_frame.add_item")
+    add_snd(mut pack, SND_FRAME_REMOVE_ITEM, "subtitle.exposure.photograph_frame.remove_item")
+    add_snd(mut pack, SND_FRAME_ROTATE_ITEM, "subtitle.exposure.photograph_frame.rotate_item")
+    add_snd(mut pack, SND_STAND_PLACE, "subtitles.block.generic.place")
+    add_snd(mut pack, SND_STAND_HIT, "subtitles.block.generic.hit")
+    add_snd(mut pack, SND_STAND_BREAK, "subtitles.block.generic.break")
+    add_snd(mut pack, SND_STAND_SET_CAMERA, "subtitle.exposure.camera_stand.set_camera")
+    add_snd(mut pack, SND_STAND_REMOVE_CAMERA, "subtitle.exposure.camera_stand.remove_camera")
+    add_snd(mut pack, SND_LIGHTROOM_PRINT, "subtitle.exposure.lightroom.print")
+    add_snd(mut pack, SND_WRITE, "")
+    add_snd(mut pack, SND_BSOD, "subtitle.exposure.misc.bsod")
+
+    // 6. Custom player statistics (3).
+    pack.add_custom_stat(EXP_NS, STAT_INTERACT_LIGHTROOM, content.STAT_FMT_DEFAULT)
+    pack.add_custom_stat(EXP_NS, STAT_FRAMES_EXPOSED, content.STAT_FMT_DEFAULT)
+    pack.add_custom_stat(EXP_NS, STAT_FLASHES_TRIGGERED, content.STAT_FMT_DEFAULT)
+
+    // 7. Custom advancement criterion triggers (4, `MCRT`).
+    pack.add_criterion_trigger(EXP_NS, TRIG_FRAME_EXPOSED)
+    pack.add_criterion_trigger(EXP_NS, TRIG_FRAME_PRINTED)
+    pack.add_criterion_trigger(EXP_NS, TRIG_ENDERMAN_EYES)
+    pack.add_criterion_trigger(EXP_NS, TRIG_PROJECT_IMAGE)
+
+    // 8. Keybind (1): default unbound (`0`), falls back to Sneak while in viewfinder (matches upstream).
+    pack.add_keybind(EXP_NS, KEYBIND_CAMERA_CONTROLS, KEYBIND_CATEGORY, content.KeybindDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        category_off: 0u32,
+        category_len: 0u32,
+        default_key: 0u16,
+        mod_mask: 0u16,
+        context: content.KEYCTX_INGAME,
+    })
+
+    // 9. Creative tab linked to `exposure:camera` by `id_hash` (multi-mod safe).
+    pack.add_creative_tab_with_icon(
+        EXP_NS,
+        CREATIVE_TAB_PATH,
+        CREATIVE_TAB_TITLE_KEY,
+        content.CreativeTabDef {
+            id_hash: 0u64,
+            name_off: 0u32,
+            name_len: 0u32,
+            title_off: 0u32,
+            title_len: 0u32,
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+            sort_order: 0u16,
+            flags: 0u16,
+        },
+        EXP_NS,
+        "camera",
+    )
+}
+
+/// Builds and returns the standalone BLAKE3-sealed `MCNT` content pack bytes.
+pub fn build_content_defs() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    content.ContentPackBuilder.finish(move b)
+}

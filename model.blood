@@ -1,0 +1,710 @@
+namespace exposure
+
+// Core data models for Exposure items, frames, blocks, and entities.
+
+/// Maximum frames stored on a single film roll (matches upstream `1..=256`).
+pub const MAX_FILM_FRAMES: u64 = 256u64
+/// Default frames on a fresh film roll (matches upstream `FilmItem`).
+pub const DEFAULT_FILM_FRAMES: u16 = 16u16
+/// Maximum pages in a Photo Album (matches upstream `AlbumContent.MAX_PAGES`).
+pub const MAX_ALBUM_PAGES: u64 = 16u64
+/// Maximum UTF-8 bytes in a single album page note.
+pub const MAX_ALBUM_NOTE_BYTES: u64 = 512u64
+/// Maximum UTF-8 bytes in a signed album title.
+pub const MAX_ALBUM_TITLE_BYTES: u64 = 64u64
+/// Maximum photographs inside `StackedPhotographs` (hard upper bound; config defaults to `16`).
+pub const MAX_STACKED_PHOTOS_HARD: u64 = 64u64
+/// Maximum UTF-8 bytes in an exposure ID.
+pub const MAX_EXPOSURE_ID_BYTES: u64 = 128u64
+/// Maximum UTF-8 bytes in an item rename / projector path.
+pub const MAX_RENAME_BYTES: u64 = 150u64
+
+/// `Frame.flags` bit 0: camera flash fired.
+pub const FRAME_FLAG_FLASH: u16 = 1u16 << 0u16
+/// `Frame.flags` bit 1: captured in selfie mode.
+pub const FRAME_FLAG_SELFIE: u16 = 1u16 << 1u16
+/// `Frame.flags` bit 2: captured from a `CameraStandEntity`.
+pub const FRAME_FLAG_ON_STAND: u16 = 1u16 << 2u16
+/// `Frame.flags` bit 3: combined chromatic (trichrome) photograph.
+pub const FRAME_FLAG_CHROMATIC: u16 = 1u16 << 3u16
+/// `Frame.flags` bit 4: projected via `InterplanarProjector`.
+pub const FRAME_FLAG_PROJECTED: u16 = 1u16 << 4u16
+/// `Frame.flags` bit 5: loaded via `/exposure load`.
+pub const FRAME_FLAG_LOADED: u16 = 1u16 << 5u16
+/// `Frame.flags` bit 6: `identifier` is a static resource texture path (`ns:textures/...png`).
+pub const FRAME_FLAG_IS_TEXTURE: u16 = 1u16 << 6u16
+/// `Frame.flags` bit 7: captured in `minecraft:the_end`.
+pub const FRAME_FLAG_IN_END: u16 = 1u16 << 7u16
+
+/// Compact item stack record preserving `meta_id`.
+@derive(Copy, Eq)
+pub struct StoredStack {
+    /// Canonical item `xxh64` (`0` = empty).
+    pub item_hash: u64
+    /// Stack count (`0` = empty).
+    pub count: u32
+    /// Interned `MCP1` `meta_id` (`0` = default components).
+    pub meta_id: u32
+}
+
+/// Empty `StoredStack`.
+@budget(max_heap_allocs: 0)
+pub fn StoredStack.empty() -> StoredStack {
+    StoredStack { item_hash: 0u64, count: 0u32, meta_id: 0u32 }
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn stack_is_empty(s: StoredStack) -> bool {
+    s.item_hash == 0u64 || s.count == 0u32
+}
+
+/// Returns `true` when two non-empty stacks share both `item_hash` and `meta_id`.
+@budget(max_heap_allocs: 0)
+pub fn stack_same_item_meta(a: StoredStack, b: StoredStack) -> bool {
+    !stack_is_empty(a) && !stack_is_empty(b) && a.item_hash == b.item_hash && a.meta_id == b.meta_id
+}
+
+/// Converts a `marrow.StackHandle` to `StoredStack`.
+@budget(max_heap_allocs: 0)
+pub fn stored_from_handle(sh: marrow.StackHandle) -> StoredStack {
+    if marrow.stack_handle_is_empty(sh) || sh.amount <= 0i64 {
+        return StoredStack.empty()
+    }
+    let cnt: u32 = if sh.amount > 99i64 { 99u32 } else { sh.amount.to_u32() }
+    StoredStack {
+        item_hash: sh.key.bits,
+        count: cnt,
+        meta_id: (sh.aux_val & 0xFFFF_FFFFu64).to_u32(),
+    }
+}
+
+/// Converts a `StoredStack` to `marrow.StackHandle`.
+@budget(max_heap_allocs: 0)
+pub fn stored_to_handle(s: StoredStack) -> marrow.StackHandle {
+    if stack_is_empty(s) {
+        return marrow.stack_handle_empty()
+    }
+    marrow.StackHandle {
+        key: resource.ResourceKey { bits: s.item_hash },
+        amount: s.count.to_i64(),
+        aux_val: s.meta_id.to_u64(),
+    }
+}
+
+/// Summary of one entity detected inside a camera frame (up to 10 per `Frame`).
+@derive(Copy, Eq)
+pub struct EntityInFrame {
+    /// Entity type `xxh64`.
+    pub type_hash: u64
+    /// Distance from camera in blocks.
+    pub distance: f32
+    /// True if tamed (for `family_portrait`).
+    pub is_tamed: bool
+    /// Vehicle entity type `xxh64` (`0` if not riding).
+    pub vehicle_type_hash: u64
+}
+
+/// Metadata for one exposed film frame or printed photograph (matches upstream `Frame`).
+@derive(Eq)
+pub struct Frame {
+    /// Saved exposure ID (e.g. `"player_1"`) or texture resource location when `FRAME_FLAG_IS_TEXTURE` is set.
+    pub identifier: str
+    /// B&W or Color.
+    pub exp_type: ExposureType
+    /// Photographer name (empty for loot/unknown).
+    pub photographer: str
+    /// Photographer UUID high 64 bits.
+    pub photographer_uuid_hi: u64
+    /// Photographer UUID low 64 bits.
+    pub photographer_uuid_lo: u64
+    /// Unix timestamp in seconds.
+    pub timestamp_unix: u64
+    /// Dimension ID where captured.
+    pub dim: i32
+    /// Block X where captured.
+    pub pos_x: i32
+    /// Block Y where captured.
+    pub pos_y: i32
+    /// Block Z where captured.
+    pub pos_z: i32
+    /// Focal length in mm.
+    pub focal_length: u16
+    /// Shutter speed index (`0..10`).
+    pub shutter_idx: u8
+    /// Ambient light level (`0..=15`).
+    pub light_level: u8
+    /// World day time (`0..24000`).
+    pub day_time: u32
+    /// `FRAME_FLAG_*` bitmask.
+    pub flags: u16
+    /// Chromatic separation channel (`None`/`Red`/`Green`/`Blue`).
+    pub color_channel: ColorChannel
+    /// Up to 10 entities captured in the frame.
+    pub entities: Vec<EntityInFrame>
+}
+
+/// Empty `Frame`.
+pub fn Frame.empty() -> Frame {
+    Frame {
+        identifier: "",
+        exp_type: .BlackAndWhite,
+        photographer: "",
+        photographer_uuid_hi: 0u64,
+        photographer_uuid_lo: 0u64,
+        timestamp_unix: 0u64,
+        dim: 0i32,
+        pos_x: 0i32,
+        pos_y: 0i32,
+        pos_z: 0i32,
+        focal_length: 18u16,
+        shutter_idx: SHUTTER_SPEED_DEFAULT_IDX,
+        light_level: 15u8,
+        day_time: 6000u32,
+        flags: 0u16,
+        color_channel: .None,
+        entities: Vec.new<EntityInFrame>(),
+    }
+}
+
+/// Creates a `Frame` backed by a bundled resource texture (`FRAME_FLAG_IS_TEXTURE`).
+pub fn frame_from_texture(tex_loc: str, exp_type: ExposureType, ch: ColorChannel) -> Frame {
+    let f: Frame = Frame.empty()
+    f.identifier = tex_loc.clone()
+    f.exp_type = exp_type
+    f.flags = FRAME_FLAG_IS_TEXTURE
+    f.color_channel = ch
+    f
+}
+
+/// Returns `true` when `f` references a static bundled texture resource.
+@budget(max_heap_allocs: 0)
+pub fn frame_is_texture(f: Frame) -> bool {
+    (f.flags & FRAME_FLAG_IS_TEXTURE) != 0u16
+}
+
+/// Clones a `Frame`.
+pub fn frame_clone(f: Frame) -> Frame {
+    Frame {
+        identifier: f.identifier.clone(),
+        exp_type: f.exp_type,
+        photographer: f.photographer.clone(),
+        photographer_uuid_hi: f.photographer_uuid_hi,
+        photographer_uuid_lo: f.photographer_uuid_lo,
+        timestamp_unix: f.timestamp_unix,
+        dim: f.dim,
+        pos_x: f.pos_x,
+        pos_y: f.pos_y,
+        pos_z: f.pos_z,
+        focal_length: f.focal_length,
+        shutter_idx: f.shutter_idx,
+        light_level: f.light_level,
+        day_time: f.day_time,
+        flags: f.flags,
+        color_channel: f.color_channel,
+        entities: f.entities.slice(0u64, f.entities.len()),
+    }
+}
+
+/// Camera attachment slot indices (`0..4`).
+pub const ATT_FILM: u64 = 0u64
+/// Flash attachment slot index.
+pub const ATT_FLASH: u64 = 1u64
+/// Lens attachment slot index.
+pub const ATT_LENS: u64 = 2u64
+/// Filter attachment slot index.
+pub const ATT_FILTER: u64 = 3u64
+/// Total camera attachment slots.
+pub const ATT_COUNT: u64 = 4u64
+
+/// Serialized state of an `exposure:camera` item.
+@derive(Copy, Eq)
+pub struct CameraData {
+    /// Unique camera instance ID (`0` = unassigned).
+    pub camera_id: u64
+    /// Golden camera cosmetic variant.
+    pub gold: bool
+    /// True while viewfinder is active.
+    pub active: bool
+    /// True while in selfie mode.
+    pub selfie: bool
+    /// Shutter speed index (`0..10`).
+    pub shutter_idx: u8
+    /// Active composition guide.
+    pub guide: CompositionGuide
+    /// Active self-timer setting.
+    pub self_timer: SelfTimer
+    /// Active flash mode.
+    pub flash_mode: FlashMode
+    /// Normalized zoom in `[0.0, 1.0]`.
+    pub zoom: f32
+    /// Selfie pitch offset in degrees.
+    pub selfie_rot_x: f32
+    /// Selfie yaw offset in degrees.
+    pub selfie_rot_y: f32
+    /// Tick when shutter closes (`0` = closed).
+    pub shutter_close_tick: u64
+    /// Tick when self-timer started (`0` = inactive).
+    pub timer_start_tick: u64
+    /// Tick when self-timer fires (`0` = inactive).
+    pub timer_end_tick: u64
+    /// Four attachment slots: `[film, flash, lens, filter]`.
+    pub attachments: [StoredStack; 4]
+}
+
+/// Default empty `CameraData`.
+@budget(max_heap_allocs: 0)
+pub fn CameraData.default() -> CameraData {
+    CameraData {
+        camera_id: 0u64,
+        gold: false,
+        active: false,
+        selfie: false,
+        shutter_idx: SHUTTER_SPEED_DEFAULT_IDX,
+        guide: .None,
+        self_timer: .Off,
+        flash_mode: .Off,
+        zoom: 0.0f32,
+        selfie_rot_x: 0.0f32,
+        selfie_rot_y: 0.0f32,
+        shutter_close_tick: 0u64,
+        timer_start_tick: 0u64,
+        timer_end_tick: 0u64,
+        attachments: [StoredStack.empty(); 4],
+    }
+}
+
+/// Serialized state of an undeveloped or developed film roll.
+@derive(Eq)
+pub struct FilmData {
+    /// B&W or Color.
+    pub exp_type: ExposureType
+    /// Maximum frames (`1..=256`, default `16`).
+    pub max_frames: u16
+    /// Square frame size in pixels (`16..=2048`, default `320`).
+    pub frame_size: u16
+    /// Film stock style.
+    pub style: FilmStyle
+    /// Palette ID (default `"exposure:map_colors_plus"`).
+    pub palette_id: str
+    /// Dithering mode.
+    pub dither_mode: DitherMode
+    /// Exposed frames.
+    pub frames: Vec<Frame>
+}
+
+/// Default `FilmData` for a film item hash.
+pub fn film_data_default(ids: IdTable, item_hash: u64, default_size: u32) -> FilmData {
+    let et: ExposureType = if is_color_film_roll(ids, item_hash) || item_hash == ids.dev_color_film {
+        .Color
+    } else {
+        .BlackAndWhite
+    }
+    let st: FilmStyle = if is_high_sensitivity_film(ids, item_hash) {
+        FilmStyle.high_sensitivity()
+    } else {
+        FilmStyle.empty()
+    }
+    let sz: u16 = if default_size < 16u32 { 16u16 } else if default_size > 2048u32 { 2048u16 } else { default_size.to_u16() }
+    FilmData {
+        exp_type: et,
+        max_frames: DEFAULT_FILM_FRAMES,
+        frame_size: sz,
+        style: st,
+        palette_id: PALETTE_ID_MAP_COLORS_PLUS,
+        dither_mode: .Dithered,
+        frames: Vec.new<Frame>(),
+    }
+}
+
+/// Clones a `FilmData`.
+pub fn film_data_clone(d: FilmData) -> FilmData {
+    let fs: Vec<Frame> = Vec.with_capacity<Frame>(d.frames.len())
+    let i: u64 = 0u64
+    while i < d.frames.len() {
+        fs.push(frame_clone(d.frames[i]))
+        i += 1u64
+    }
+    FilmData {
+        exp_type: d.exp_type,
+        max_frames: d.max_frames,
+        frame_size: d.frame_size,
+        style: d.style,
+        palette_id: d.palette_id.clone(),
+        dither_mode: d.dither_mode,
+        frames: move fs,
+    }
+}
+
+/// Serialized state of a `photograph` or `aged_photograph` item.
+@derive(Eq)
+pub struct PhotographData {
+    /// Printed frame metadata.
+    pub frame: Frame
+    /// Exposure type (determines B&W vs Color copying recipe).
+    pub exp_type: ExposureType
+    /// Copy generation (`0` = original, `1` = copy, `2` = copy of copy; `< 2` can be copied).
+    pub generation: u8
+}
+
+/// Empty `PhotographData`.
+pub fn PhotographData.empty() -> PhotographData {
+    PhotographData { frame: Frame.empty(), exp_type: .BlackAndWhite, generation: 0u8 }
+}
+
+/// Clones a `PhotographData`.
+pub fn photo_data_clone(p: PhotographData) -> PhotographData {
+    PhotographData { frame: frame_clone(p.frame), exp_type: p.exp_type, generation: p.generation }
+}
+
+/// One entry inside `StackedPhotographs` (stores full item identity + decoded `PhotographData` + optional name).
+@derive(Eq)
+pub struct StackedPhotoEntry {
+    /// True for `exposure:aged_photograph`, false for `exposure:photograph`.
+    pub aged: bool
+    /// Photograph data.
+    pub photo: PhotographData
+    /// Optional custom name preserved across stacking/unstacking.
+    pub custom_name: str
+}
+
+/// Clones a `StackedPhotoEntry`.
+pub fn stacked_entry_clone(e: StackedPhotoEntry) -> StackedPhotoEntry {
+    StackedPhotoEntry { aged: e.aged, photo: photo_data_clone(e.photo), custom_name: e.custom_name.clone() }
+}
+
+/// Serialized state of `exposure:stacked_photographs` (bottom-to-top; last element is top).
+@derive(Eq)
+pub struct StackedPhotosData {
+    /// Stored photographs (`0..=64`).
+    pub items: Vec<StackedPhotoEntry>
+}
+
+/// Serialized state of `exposure:chromatic_sheet` (`0..=3` layers: R, G, B).
+@derive(Eq)
+pub struct ChromaticSheetData {
+    /// Separation layers in order (`0`=R, `1`=G, `2`=B).
+    pub layers: Vec<Frame>
+}
+
+/// One page of an editable or signed Photo Album.
+@derive(Eq)
+pub struct AlbumPage {
+    /// True if a photograph is mounted on this page.
+    pub has_photo: bool
+    /// True if the mounted photograph is aged.
+    pub aged: bool
+    /// Mounted photograph metadata.
+    pub photo: PhotographData
+    /// Optional custom name of the mounted photograph.
+    pub photo_name: str
+    /// Handwritten page note (up to `MAX_ALBUM_NOTE_BYTES`).
+    pub note: str
+}
+
+/// Empty `AlbumPage`.
+pub fn AlbumPage.empty() -> AlbumPage {
+    AlbumPage {
+        has_photo: false,
+        aged: false,
+        photo: PhotographData.empty(),
+        photo_name: "",
+        note: "",
+    }
+}
+
+/// Clones an `AlbumPage`.
+pub fn album_page_clone(p: AlbumPage) -> AlbumPage {
+    AlbumPage {
+        has_photo: p.has_photo,
+        aged: p.aged,
+        photo: photo_data_clone(p.photo),
+        photo_name: p.photo_name.clone(),
+        note: p.note.clone(),
+    }
+}
+
+/// Serialized state of `exposure:album` (always 16 pages in memory, matching upstream `MAX_PAGES`).
+@derive(Eq)
+pub struct AlbumData {
+    /// Pages (`0..=16`).
+    pub pages: Vec<AlbumPage>
+}
+
+/// Creates a fresh 16-page empty `AlbumData`.
+pub fn AlbumData.empty() -> AlbumData {
+    let ps: Vec<AlbumPage> = Vec.with_capacity<AlbumPage>(MAX_ALBUM_PAGES)
+    let i: u64 = 0u64
+    while i < MAX_ALBUM_PAGES {
+        ps.push(AlbumPage.empty())
+        i += 1u64
+    }
+    AlbumData { pages: move ps }
+}
+
+/// Counts how many pages in `a` contain a photograph.
+@budget(max_heap_allocs: 0)
+pub fn album_photo_count(pages: [AlbumPage]) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < pages.len() {
+        if pages[i].has_photo { c += 1u32 }
+        i += 1u64
+    }
+    c
+}
+
+/// Serialized state of `exposure:signed_album`.
+@derive(Eq)
+pub struct SignedAlbumData {
+    /// Album title (`<= 64` bytes).
+    pub title: str
+    /// Author player name.
+    pub author: str
+    /// Trimmed non-trailing-empty pages (`1..=16`).
+    pub pages: Vec<AlbumPage>
+}
+
+/// Serialized state of `exposure:interplanar_projector` / `broken_interplanar_projector`.
+@derive(Eq)
+pub struct ProjectorData {
+    /// Palettization mode (`Dithered` or `Clean`).
+    pub mode: DitherMode
+    /// Error code displayed on BSOD when broken (empty when intact).
+    pub error_code: str
+}
+
+/// Default `ProjectorData`.
+pub fn ProjectorData.default() -> ProjectorData {
+    ProjectorData { mode: .Dithered, error_code: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Block-entity & world entity records
+// ---------------------------------------------------------------------------
+
+/// Lightroom slot count (`7`).
+pub const LR_SLOTS: u64 = 7u64
+/// Lightroom film slot index (`0`).
+pub const LR_FILM: u64 = 0u64
+/// Lightroom paper / chromatic sheet slot index (`1`).
+pub const LR_PAPER: u64 = 1u64
+/// Lightroom cyan dye slot index (`2`).
+pub const LR_CYAN: u64 = 2u64
+/// Lightroom magenta dye slot index (`3`).
+pub const LR_MAGENTA: u64 = 3u64
+/// Lightroom yellow dye slot index (`4`).
+pub const LR_YELLOW: u64 = 4u64
+/// Lightroom black dye slot index (`5`).
+pub const LR_BLACK: u64 = 5u64
+/// Lightroom output slot index (`6`).
+pub const LR_RESULT: u64 = 6u64
+
+/// Horizontal facing ordinal (`0`=N, `1`=S, `2`=W, `3`=E).
+pub const FACING_NORTH: u8 = 0u8
+/// South facing ordinal.
+pub const FACING_SOUTH: u8 = 1u8
+/// West facing ordinal.
+pub const FACING_WEST: u8 = 2u8
+/// East facing ordinal.
+pub const FACING_EAST: u8 = 3u8
+
+/// 6-way block face index matching Minecraft `Direction.get3DDataValue()`.
+pub const DIR_DOWN: u8 = 0u8
+/// Up (`+Y`).
+pub const DIR_UP: u8 = 1u8
+/// North (`-Z`).
+pub const DIR_NORTH: u8 = 2u8
+/// South (`+Z`).
+pub const DIR_SOUTH: u8 = 3u8
+/// West (`-X`).
+pub const DIR_WEST: u8 = 4u8
+/// East (`+X`).
+pub const DIR_EAST: u8 = 5u8
+
+/// Returns the unit integer normal `(dx, dy, dz)` for a 6-way `DIR_*`.
+@budget(max_heap_allocs: 0)
+pub fn dir_normal(d: u8) -> (i32, i32, i32) {
+    if d == DIR_DOWN { (0i32, -1i32, 0i32) }
+    else if d == DIR_UP { (0i32, 1i32, 0i32) }
+    else if d == DIR_NORTH { (0i32, 0i32, -1i32) }
+    else if d == DIR_SOUTH { (0i32, 0i32, 1i32) }
+    else if d == DIR_WEST { (-1i32, 0i32, 0i32) }
+    else { (1i32, 0i32, 0i32) }
+}
+
+/// Server-authoritative state of one placed `exposure:lightroom` block.
+@derive(Copy, Eq)
+pub struct LightroomState {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Horizontal facing (`FACING_*`).
+    pub facing: u8
+    /// True while actively printing.
+    pub printing: bool
+    /// True when `#exposure:chromatic_refractors` (tinted glass) is directly above.
+    pub refracted: bool
+    /// Selected frame index on the loaded developed film.
+    pub selected_frame: u16
+    /// Current print progress in ticks.
+    pub progress: u32
+    /// Total print time in ticks (`0` when idle).
+    pub print_time: u32
+    /// Stored XP waiting to be awarded when result is taken or block is broken.
+    pub stored_xp: u32
+    /// True when started by redstone (advances frame & ejects film after last frame).
+    pub advance_frame: bool
+    /// Requested printing mode (`Regular` or `Chromatic`).
+    pub mode: PrintingMode
+    /// Last interacting player entity ID (for advancement attribution).
+    pub last_player_id: u32
+    /// 7 inventory slots (`film, paper, cyan, magenta, yellow, black, result`).
+    pub slots: [StoredStack; 7]
+}
+
+/// Creates a fresh empty `LightroomState` at `(dim, x, y, z)`.
+@budget(max_heap_allocs: 0)
+pub fn LightroomState.new(dim: i32, x: i32, y: i32, z: i32, facing: u8) -> LightroomState {
+    LightroomState {
+        dim: dim, x: x, y: y, z: z,
+        facing: facing,
+        printing: false,
+        refracted: false,
+        selected_frame: 0u16,
+        progress: 0u32,
+        print_time: 0u32,
+        stored_xp: 0u32,
+        advance_frame: false,
+        mode: .Regular,
+        last_player_id: 0u32,
+        slots: [StoredStack.empty(); 7],
+    }
+}
+
+/// Active temporary `exposure:flash` light block scheduled for removal after 8 ticks.
+@derive(Copy, Eq)
+pub struct FlashEntry {
+    /// Dimension ID.
+    pub dim: i32
+    /// Block X.
+    pub x: i32
+    /// Block Y.
+    pub y: i32
+    /// Block Z.
+    pub z: i32
+    /// Server tick when the flash block should be removed.
+    pub expire_tick: u64
+    /// True if placed inside a water source block (restores water on expiry).
+    pub waterlogged: bool
+}
+
+/// Persistent record for a placed `PhotographFrameEntity` or `GlassPhotographFrameEntity`.
+@derive(Eq)
+pub struct PhotoFrameRecord {
+    /// Stable mod-assigned record ID (survives save/reload).
+    pub uid: u64
+    /// Live host entity ID (`ai.ENTITY_NULL` before respawn/sync).
+    pub entity_id: ai.EntityId
+    /// Dimension ID.
+    pub dim: i32
+    /// Attached air block X (adjacent to supporting block).
+    pub x: i32
+    /// Attached air block Y.
+    pub y: i32
+    /// Attached air block Z.
+    pub z: i32
+    /// Outward 6-way facing (`DIR_*`).
+    pub facing: u8
+    /// True for `exposure:glass_photograph_frame`.
+    pub is_glass: bool
+    /// Frame size (`0` = 1x1, `1` = 2x2, `2` = 3x3).
+    pub size: u8
+    /// Mounted photograph rotation (`0..=3`, 90-degree CW steps).
+    pub rotation: u8
+    /// True after applying `minecraft:glow_ink_sac` (fullbright render).
+    pub glowing: bool
+    /// True when a photograph is mounted.
+    pub has_photo: bool
+    /// True when the mounted photograph is aged.
+    pub photo_aged: bool
+    /// Mounted photograph metadata (kept inline for client 3D sync and persistence).
+    pub photo: PhotographData
+    /// Optional custom name of the mounted photograph.
+    pub photo_name: str
+}
+
+/// Clones a `PhotoFrameRecord`.
+pub fn photo_frame_clone(r: PhotoFrameRecord) -> PhotoFrameRecord {
+    PhotoFrameRecord {
+        uid: r.uid,
+        entity_id: r.entity_id,
+        dim: r.dim, x: r.x, y: r.y, z: r.z,
+        facing: r.facing,
+        is_glass: r.is_glass,
+        size: r.size,
+        rotation: r.rotation,
+        glowing: r.glowing,
+        has_photo: r.has_photo,
+        photo_aged: r.photo_aged,
+        photo: photo_data_clone(r.photo),
+        photo_name: r.photo_name.clone(),
+    }
+}
+
+/// Persistent record for a placed `CameraStandEntity`.
+@derive(Copy, Eq)
+pub struct CameraStandRecord {
+    /// Stable mod-assigned record ID.
+    pub uid: u64
+    /// Live host entity ID (`ai.ENTITY_NULL` before respawn/sync).
+    pub entity_id: ai.EntityId
+    /// Dimension ID.
+    pub dim: i32
+    /// World X (feet center).
+    pub x: f64
+    /// World Y (feet).
+    pub y: f64
+    /// World Z (feet center).
+    pub z: f64
+    /// Camera yaw in degrees.
+    pub yaw: f32
+    /// Camera pitch in degrees.
+    pub pitch: f32
+    /// Mounted camera stack (empty if none).
+    pub camera: StoredStack
+    /// Owner UUID high 64 bits.
+    pub owner_uuid_hi: u64
+    /// Owner UUID low 64 bits.
+    pub owner_uuid_lo: u64
+    /// Remaining shutter cooldown in ticks.
+    pub cooldown: u32
+    /// True when malfunctioned (e.g. triggered out of working range).
+    pub malfunctioned: bool
+    /// Previous-tick redstone power state (for rising-edge trigger).
+    pub last_powered: bool
+    /// Current operating player ID (`0` = none, session-only).
+    pub operator_id: u32
+    /// Wobble timer ticks after hit.
+    pub hurt_ticks: u16
+    /// Accumulated hit damage (decays over time).
+    pub damage: f32
+}
+
+/// One entry in the server's recent frame history (for `/exposure show latest` and `chromatic_from_last_three_exposures`).
+@derive(Eq)
+pub struct FrameHistoryEntry {
+    /// Author player UUID high 64 bits.
+    pub uuid_hi: u64
+    /// Author player UUID low 64 bits.
+    pub uuid_lo: u64
+    /// Author player name.
+    pub player_name: str
+    /// Captured frame metadata.
+    pub frame: Frame
+}

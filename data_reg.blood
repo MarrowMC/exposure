@@ -1,0 +1,650 @@
+namespace exposure
+
+// Camera optics, shutter speeds, enums, and data-driven registries
+// (`exposure:filter`, `exposure:lens`, `exposure:color_palette`).
+// All 19 upstream post-effect filter shaders and `spyglass` lens are seeded
+// with exact upstream constants and can be extended/overridden via datapacks.
+
+/// Exposure film/photograph color type.
+@derive(Copy, Eq)
+pub enum ExposureType {
+    /// Monochrome film or print.
+    BlackAndWhite
+    /// Full-color film or print.
+    Color
+}
+
+/// Converts `ExposureType` to its wire byte (`0` = B&W, `1` = Color).
+@budget(max_heap_allocs: 0)
+pub fn exposure_type_to_u8(t: ExposureType) -> u8 {
+    match t {
+        .BlackAndWhite => 0u8,
+        .Color => 1u8,
+    }
+}
+
+/// Decodes `ExposureType` from a wire byte.
+@budget(max_heap_allocs: 0)
+pub fn exposure_type_from_u8(v: u8) -> Option<ExposureType> {
+    if v == 0u8 { .Some(.BlackAndWhite) } else if v == 1u8 { .Some(.Color) } else { .None }
+}
+
+/// Palettizer dithering mode.
+@derive(Copy, Eq)
+pub enum DitherMode {
+    /// Floyd-Steinberg error-diffusion dithering.
+    Dithered
+    /// Nearest-color quantization without dithering.
+    Clean
+}
+
+/// Cycles `DitherMode` between `Dithered` and `Clean`.
+@budget(max_heap_allocs: 0)
+pub fn dither_mode_cycle(m: DitherMode) -> DitherMode {
+    match m {
+        .Dithered => .Clean,
+        .Clean => .Dithered,
+    }
+}
+
+/// Camera flash firing mode.
+@derive(Copy, Eq)
+pub enum FlashMode {
+    /// Never fire flash.
+    Off
+    /// Always fire flash when attached.
+    On
+    /// Fire flash when ambient light level is below `8`.
+    Auto
+}
+
+/// Cycles `FlashMode` (`Off -> On -> Auto -> Off`).
+@budget(max_heap_allocs: 0)
+pub fn flash_mode_cycle(m: FlashMode) -> FlashMode {
+    match m {
+        .Off => .On,
+        .On => .Auto,
+        .Auto => .Off,
+    }
+}
+
+/// Returns a short display label for `FlashMode`.
+@budget(max_heap_allocs: 0)
+pub fn flash_mode_label(m: FlashMode) -> str {
+    match m {
+        .Off => "OFF",
+        .On => "ON",
+        .Auto => "AUTO",
+    }
+}
+
+/// Camera self-timer delay setting (matches upstream `SelfTimer`).
+@derive(Copy, Eq)
+pub enum SelfTimer {
+    /// Immediate shutter release (`0s`).
+    Off
+    /// 1 second (`20` ticks).
+    One
+    /// 2 seconds (`40` ticks).
+    Two
+    /// 5 seconds (`100` ticks).
+    Five
+    /// 10 seconds (`200` ticks).
+    Ten
+}
+
+/// Returns self-timer delay in seconds.
+@budget(max_heap_allocs: 0)
+pub fn self_timer_seconds(t: SelfTimer) -> u32 {
+    match t {
+        .Off => 0u32,
+        .One => 1u32,
+        .Two => 2u32,
+        .Five => 5u32,
+        .Ten => 10u32,
+    }
+}
+
+/// Returns self-timer delay in server ticks (`20` ticks/sec).
+@budget(max_heap_allocs: 0)
+pub fn self_timer_ticks(t: SelfTimer) -> u64 {
+    self_timer_seconds(t).to_u64() * 20u64
+}
+
+/// Cycles `SelfTimer` (`Off -> 1s -> 2s -> 5s -> 10s -> Off`).
+@budget(max_heap_allocs: 0)
+pub fn self_timer_cycle(t: SelfTimer) -> SelfTimer {
+    match t {
+        .Off => .One,
+        .One => .Two,
+        .Two => .Five,
+        .Five => .Ten,
+        .Ten => .Off,
+    }
+}
+
+/// Returns a short label for `SelfTimer`.
+@budget(max_heap_allocs: 0)
+pub fn self_timer_label(t: SelfTimer) -> str {
+    match t {
+        .Off => "OFF",
+        .One => "1s",
+        .Two => "2s",
+        .Five => "5s",
+        .Ten => "10s",
+    }
+}
+
+/// Viewfinder composition guide overlay (matches upstream `CompositionGuides`).
+@derive(Copy, Eq)
+pub enum CompositionGuide {
+    /// No overlay lines.
+    None
+    /// Center crosshair.
+    Crosshair
+    /// 2x2 quadrant grid.
+    Quads
+    /// 3x3 rule-of-thirds grid.
+    RuleOfThirds
+}
+
+/// Cycles `CompositionGuide`.
+@budget(max_heap_allocs: 0)
+pub fn guide_cycle(g: CompositionGuide) -> CompositionGuide {
+    match g {
+        .None => .Crosshair,
+        .Crosshair => .Quads,
+        .Quads => .RuleOfThirds,
+        .RuleOfThirds => .None,
+    }
+}
+
+/// Returns a short label for `CompositionGuide`.
+@budget(max_heap_allocs: 0)
+pub fn guide_label(g: CompositionGuide) -> str {
+    match g {
+        .None => "None",
+        .Crosshair => "Cross",
+        .Quads => "Quads",
+        .RuleOfThirds => "Thirds",
+    }
+}
+
+/// Chromatic color-channel tag for RGB-filtered B&W frames.
+@derive(Copy, Eq)
+pub enum ColorChannel {
+    /// Unfiltered / not a chromatic channel.
+    None
+    /// Red separation channel.
+    Red
+    /// Green separation channel.
+    Green
+    /// Blue separation channel.
+    Blue
+}
+
+/// Returns the `0x00RRGGBB` badge color for a `ColorChannel`.
+@budget(max_heap_allocs: 0)
+pub fn color_channel_rgb(ch: ColorChannel) -> u32 {
+    match ch {
+        .None => 0x00AA_AAAAu32,
+        .Red => 0x00D9_4B43u32,
+        .Green => 0x004C_B85Bu32,
+        .Blue => 0x004B_7BD9u32,
+    }
+}
+
+/// Lightroom printing mode.
+@derive(Copy, Eq)
+pub enum PrintingMode {
+    /// Standard B&W or Color print.
+    Regular
+    /// 3-step RGB chromatic separation print (requires refractor above Lightroom).
+    Chromatic
+}
+
+/// Export visual look preset (matches upstream `ExportLook`).
+@derive(Copy, Eq)
+pub enum ExportLook {
+    /// Unmodified positive print.
+    Regular
+    /// Sepia-aged print.
+    Aged
+    /// Inverted RGB negative.
+    Negative
+    /// Translucent negative film.
+    NegativeFilm
+}
+
+/// Parses an `ExportLook` keyword (`regular`, `aged`, `negative`, `negative_film`).
+@budget(max_heap_allocs: 0)
+pub fn parse_export_look(s: str) -> Option<ExportLook> {
+    if s == "regular" { .Some(.Regular) }
+    else if s == "aged" { .Some(.Aged) }
+    else if s == "negative" { .Some(.Negative) }
+    else if s == "negative_film" { .Some(.NegativeFilm) }
+    else { .None }
+}
+
+/// Number of built-in `CameraItem` shutter speeds (`1/500` through `1"`).
+pub const SHUTTER_SPEED_COUNT: u8 = 10u8
+/// Default shutter speed index (`3` = `"1/60"`).
+pub const SHUTTER_SPEED_DEFAULT_IDX: u8 = 3u8
+
+/// Returns the notation string for shutter speed index `0..10`.
+@budget(max_heap_allocs: 0)
+pub fn shutter_notation(idx: u8) -> str {
+    if idx == 0u8 { "1/500" }
+    else if idx == 1u8 { "1/250" }
+    else if idx == 2u8 { "1/125" }
+    else if idx == 3u8 { "1/60" }
+    else if idx == 4u8 { "1/30" }
+    else if idx == 5u8 { "1/15" }
+    else if idx == 6u8 { "1/8" }
+    else if idx == 7u8 { "1/4" }
+    else if idx == 8u8 { "1/2" }
+    else { "1\"" }
+}
+
+/// Returns the duration in milliseconds for shutter speed index `0..10`.
+@budget(max_heap_allocs: 0)
+pub fn shutter_duration_ms(idx: u8) -> f32 {
+    if idx == 0u8 { 2.0f32 }
+    else if idx == 1u8 { 4.0f32 }
+    else if idx == 2u8 { 8.0f32 }
+    else if idx == 3u8 { 16.666666f32 }
+    else if idx == 4u8 { 33.333332f32 }
+    else if idx == 5u8 { 66.666664f32 }
+    else if idx == 6u8 { 125.0f32 }
+    else if idx == 7u8 { 250.0f32 }
+    else if idx == 8u8 { 500.0f32 }
+    else { 1000.0f32 }
+}
+
+/// Returns the duration in ticks (`>= 1`) for shutter speed index `0..10`.
+@budget(max_heap_allocs: 0)
+pub fn shutter_duration_ticks(idx: u8) -> u64 {
+    let t: u64 = (shutter_duration_ms(idx) / 50.0f32).to_u64()
+    if t < 1u64 { 1u64 } else { t }
+}
+
+/// Returns `true` when the shutter speed should play `shutter_ticking` (`>= 1"`).
+@budget(max_heap_allocs: 0)
+pub fn shutter_should_tick(idx: u8) -> bool {
+    shutter_duration_ms(idx) > 999.0f32
+}
+
+/// Returns exposure stops relative to `1/60` (`log2(ms / 16.6667)`).
+@budget(max_heap_allocs: 0)
+pub fn shutter_stops(idx: u8) -> f32 {
+    let ratio: f64 = shutter_duration_ms(idx).to_f64() / shutter_duration_ms(SHUTTER_SPEED_DEFAULT_IDX).to_f64()
+    (std.f64.ln(ratio) / std.f64.ln(2.0f64)).to_f32()
+}
+
+/// Returns upstream `ShutterSpeed.getBrightness()` (`1.0 + stops * 0.2`).
+@budget(max_heap_allocs: 0)
+pub fn shutter_brightness(idx: u8) -> f32 {
+    let b: f32 = 1.0f32 + shutter_stops(idx) * 0.2f32
+    if b < 0.05f32 { 0.05f32 } else { b }
+}
+
+/// Parses a shutter speed notation (`"1/60"`, `"1\""`, etc.) to its duration in ms.
+pub fn parse_shutter_ms(s: str) -> Option<f32> {
+    let t: str = s.trim()
+    if t.len() < 2u64 { return .None }
+    if t.ends_with("\"") {
+        let num_s: str = t[0u64..(t.len() - 1u64)].clone()
+        let secs: u64 = try { std.num.parse_u64(num_s)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if secs == 0u64 || secs > 60u64 { return .None }
+        return .Some((secs * 1000u64).to_f32())
+    }
+    if t.starts_with("1/") {
+        let den_s: str = t[2u64..t.len()].clone()
+        let den: u64 = try { std.num.parse_u64(den_s)? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if den == 0u64 || den > 10000u64 { return .None }
+        return .Some(1000.0f32 / den.to_f32())
+    }
+    .None
+}
+
+/// Lens focal-length range in millimeters (35mm/36mm full-frame equivalent).
+@derive(Copy, Eq)
+pub struct FocalRange {
+    /// Minimum focal length in mm (`>= 1`).
+    pub min_mm: u16
+    /// Maximum focal length in mm (`>= min_mm`).
+    pub max_mm: u16
+}
+
+/// Parses `"18-55"` or prime `"50"` into a validated `FocalRange` (`1..=1000` mm).
+pub fn parse_focal_range_str(s: str) -> Option<FocalRange> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let dash_opt: Option<u64> = try { .Some(t.find("-")?) } catch { std.NotFound { .. } => .None }
+    if dash_opt is .Some(d) {
+        if d == 0u64 || d + 1u64 >= t.len() { return .None }
+        let a: u64 = try { std.num.parse_u64(t[0u64..d].clone())? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        let b: u64 = try { std.num.parse_u64(t[(d + 1u64)..t.len()].clone())? } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if a < 1u64 || b < a || b > 1000u64 { return .None }
+        return .Some(FocalRange { min_mm: a.to_u16(), max_mm: b.to_u16() })
+    }
+    let p: u64 = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if p < 1u64 || p > 1000u64 { return .None }
+    .Some(FocalRange { min_mm: p.to_u16(), max_mm: p.to_u16() })
+}
+
+/// Interpolates focal length (mm) for normalized `zoom` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn focal_length_at_zoom(range: FocalRange, zoom: f32) -> f32 {
+    let z: f32 = if !std.f32.is_finite(zoom) || zoom < 0.0f32 { 0.0f32 } else if zoom > 1.0f32 { 1.0f32 } else { zoom }
+    let lo: f32 = range.min_mm.to_f32()
+    let hi: f32 = range.max_mm.to_f32()
+    lo + (hi - lo) * z
+}
+
+/// Converts focal length (mm, 36mm film width) to vertical FOV in degrees (matches upstream `Fov.java`).
+@budget(max_heap_allocs: 0)
+pub fn focal_length_to_fov(focal_mm: f32) -> f32 {
+    let fl: f64 = if !std.f32.is_finite(focal_mm) || focal_mm < 1.0f32 { 18.0f64 } else { focal_mm.to_f64() }
+    let rad: f64 = 2.0f64 * std.f64.atan(36.0f64 / (2.0f64 * fl))
+    (rad * 57.29577951308232f64).to_f32()
+}
+
+/// Converts FOV in degrees to focal length (mm, 36mm film width).
+@budget(max_heap_allocs: 0)
+pub fn fov_to_focal_length(fov_deg: f32) -> f32 {
+    let clamped: f64 = if !std.f32.is_finite(fov_deg) || fov_deg < 1.0f32 { 1.0f64 } else if fov_deg > 170.0f32 { 170.0f64 } else { fov_deg.to_f64() }
+    let half_rad: f64 = clamped * 0.5f64 * 0.017453292519943295f64
+    (36.0f64 / (2.0f64 * std.f64.tan(half_rad))).to_f32()
+}
+
+/// Computes the multiplicative `Gpu.set_fov` scale matching `target_fov_deg` relative to `base_fov_deg`.
+@budget(max_heap_allocs: 0)
+pub fn fov_scale_for_target(base_fov_deg: f32, target_fov_deg: f32) -> f32 {
+    let base: f32 = if !std.f32.is_finite(base_fov_deg) || base_fov_deg < 10.0f32 { 70.0f32 } else { base_fov_deg }
+    let s: f32 = target_fov_deg / base
+    if s < marrow.FOV_SCALE_MIN { marrow.FOV_SCALE_MIN } else if s > marrow.FOV_SCALE_MAX { marrow.FOV_SCALE_MAX } else { s }
+}
+
+/// Uniform parameters for one Exposure post-effect filter (shared by GPU SPIR-V and CPU pipeline).
+@derive(Copy, Eq)
+pub struct FilterParams {
+    /// RGB multiplier.
+    pub mul_r: f32
+    /// Green multiplier.
+    pub mul_g: f32
+    /// Blue multiplier.
+    pub mul_b: f32
+    /// RGB additive offset (red).
+    pub add_r: f32
+    /// Green additive offset.
+    pub add_g: f32
+    /// Blue additive offset.
+    pub add_b: f32
+    /// Saturation multiplier (`1.0` = neutral).
+    pub saturation: f32
+    /// Contrast multiplier (`1.0` = neutral).
+    pub contrast: f32
+    /// Inversion blend (`0.0..=1.0`).
+    pub invert_amount: f32
+    /// Mosaic pixel size (`0.0` = disabled, `4.0` for BSOD).
+    pub mosaic_size: f32
+    /// Per-channel quantization levels (`0.0` = disabled, `16.0` for BSOD).
+    pub bit_resolution: f32
+}
+
+/// Identity (no-op) `FilterParams`.
+@budget(max_heap_allocs: 0)
+pub fn FilterParams.identity() -> FilterParams {
+    FilterParams {
+        mul_r: 1.0f32, mul_g: 1.0f32, mul_b: 1.0f32,
+        add_r: 0.0f32, add_g: 0.0f32, add_b: 0.0f32,
+        saturation: 1.0f32, contrast: 1.0f32,
+        invert_amount: 0.0f32, mosaic_size: 0.0f32, bit_resolution: 0.0f32,
+    }
+}
+
+/// One registered `exposure:filter` entry.
+@derive(Eq)
+pub struct FilterDef {
+    /// Canonical filter ID (`"exposure:red_pane"`).
+    pub id: str
+    /// Matching item `xxh64`.
+    pub item_hash: u64
+    /// Attachment tint (`0xAARRGGBB`).
+    pub tint_argb: u32
+    /// Shader resource location (`"exposure:shaders/post/red_filter.json"`).
+    pub shader_id: str
+    /// Short shader key (`"exposure:red_filter"`).
+    pub short_id: str
+    /// Filter shader parameters.
+    pub params: FilterParams
+    /// Optional chromatic channel (`Red`/`Green`/`Blue` for stained glass panes).
+    pub channel: ColorChannel
+}
+
+/// One registered `exposure:lens` entry.
+@derive(Eq)
+pub struct LensDef {
+    /// Canonical lens ID (`"exposure:spyglass"`).
+    pub id: str
+    /// Matching item `xxh64`.
+    pub item_hash: u64
+    /// Focal length range in mm.
+    pub range: FocalRange
+}
+
+/// Data-driven registries for filters, lenses, and color palettes.
+pub struct ExposureRegistries {
+    /// Registered filters (19 built-in + datapack entries).
+    pub filters: Vec<FilterDef>
+    /// Registered lenses (1 built-in `spyglass` + datapack entries).
+    pub lenses: Vec<LensDef>
+    /// Registered color palettes (2 built-in + datapack entries).
+    pub palettes: Vec<ColorPalette>
+    /// Last synced `Data.data_revision()`.
+    pub last_revision: u64
+}
+
+priv fn fp(mr: f32, mg: f32, mb: f32, ar: f32, ag: f32, ab: f32, sat: f32, con: f32) -> FilterParams {
+    FilterParams {
+        mul_r: mr, mul_g: mg, mul_b: mb,
+        add_r: ar, add_g: ag, add_b: ab,
+        saturation: sat, contrast: con,
+        invert_amount: 0.0f32, mosaic_size: 0.0f32, bit_resolution: 0.0f32,
+    }
+}
+
+priv fn mk_filter(id: str, item: str, tint: u32, shader_name: str, params: FilterParams, ch: ColorChannel) -> FilterDef {
+    FilterDef {
+        id: id.clone(),
+        item_hash: content.id_hash_full(item),
+        tint_argb: tint,
+        shader_id: "exposure:shaders/post/$shader_name.json",
+        short_id: "exposure:$shader_name",
+        params: params,
+        channel: ch,
+    }
+}
+
+/// Builds `ExposureRegistries` seeded with all 19 upstream filters, 1 lens, and 2 palettes.
+pub fn ExposureRegistries.default() -> ExposureRegistries {
+    let fs: Vec<FilterDef> = Vec.with_capacity<FilterDef>(24u64)
+    fs.push(mk_filter("exposure:glass_pane", "minecraft:glass_pane", 0xFFFF_FFFFu32, "crisp", fp(0.98f32, 0.98f32, 0.98f32, 0.05f32, 0.05f32, 0.05f32, 0.9f32, 1.25f32), .None))
+    fs.push(mk_filter("exposure:white_pane", "minecraft:white_stained_glass_pane", 0xFFFF_FFFFu32, "white_tint", fp(1.05f32, 1.05f32, 1.05f32, 0.1f32, 0.1f32, 0.1f32, 1.0f32, 1.0f32), .None))
+    fs.push(mk_filter("exposure:light_gray_pane", "minecraft:light_gray_stained_glass_pane", 0xFFAB_ABABu32, "light_gray_tint", fp(0.75f32, 0.75f32, 0.75f32, 0.05f32, 0.05f32, 0.05f32, 1.0f32, 1.15f32), .None))
+    fs.push(mk_filter("exposure:gray_pane", "minecraft:gray_stained_glass_pane", 0xFF43_4343u32, "gray_tint", fp(0.6f32, 0.6f32, 0.6f32, 0.05f32, 0.05f32, 0.05f32, 1.0f32, 1.2f32), .None))
+    fs.push(mk_filter("exposure:black_pane", "minecraft:black_stained_glass_pane", 0xFF1E_1B1Bu32, "black_tint", fp(0.4f32, 0.4f32, 0.4f32, 0.05f32, 0.05f32, 0.05f32, 1.0f32, 1.2f32), .None))
+    fs.push(mk_filter("exposure:brown_pane", "minecraft:brown_stained_glass_pane", 0xFF51_301Au32, "brown_tint", fp(0.8f32, 0.59f32, 0.4f32, 0.07f32, 0.06f32, 0.05f32, 0.9f32, 1.15f32), .None))
+    fs.push(mk_filter("exposure:red_pane", "minecraft:red_stained_glass_pane", 0xFFB3_312Cu32, "red_filter", fp(1.0f32, 0.2f32, 0.25f32, 0.02f32, 0.01f32, 0.01f32, 1.1f32, 0.98f32), .Red))
+    fs.push(mk_filter("exposure:orange_pane", "minecraft:orange_stained_glass_pane", 0xFFEB_8844u32, "orange_tint", fp(1.1f32, 0.78f32, 0.49f32, 0.08f32, 0.07f32, 0.04f32, 0.95f32, 1.15f32), .None))
+    fs.push(mk_filter("exposure:yellow_pane", "minecraft:yellow_stained_glass_pane", 0xFFDE_CF2Au32, "yellow_tint", fp(1.08f32, 1.02f32, 0.54f32, 0.07f32, 0.06f32, 0.02f32, 0.85f32, 1.13f32), .None))
+    fs.push(mk_filter("exposure:lime_pane", "minecraft:lime_stained_glass_pane", 0xFF41_CD34u32, "lime_tint", fp(0.55f32, 1.0f32, 0.59f32, 0.04f32, 0.05f32, 0.03f32, 0.9f32, 1.1f32), .None))
+    fs.push(mk_filter("exposure:green_pane", "minecraft:green_stained_glass_pane", 0xFF3B_511Au32, "green_filter", fp(0.25f32, 1.0f32, 0.2f32, 0.01f32, 0.02f32, 0.01f32, 1.1f32, 0.98f32), .Green))
+    fs.push(mk_filter("exposure:cyan_pane", "minecraft:cyan_stained_glass_pane", 0xFF28_7697u32, "cyan_tint", fp(0.49f32, 0.9f32, 0.85f32, 0.02f32, 0.04f32, 0.03f32, 0.9f32, 1.1f32), .None))
+    fs.push(mk_filter("exposure:light_blue_pane", "minecraft:light_blue_stained_glass_pane", 0xFF66_89D3u32, "light_blue_tint", fp(0.7f32, 0.9f32, 1.0f32, 0.03f32, 0.05f32, 0.06f32, 0.9f32, 1.1f32), .None))
+    fs.push(mk_filter("exposure:blue_pane", "minecraft:blue_stained_glass_pane", 0xFF25_3192u32, "blue_filter", fp(0.2f32, 0.25f32, 1.0f32, 0.01f32, 0.01f32, 0.02f32, 1.1f32, 0.98f32), .Blue))
+    fs.push(mk_filter("exposure:purple_pane", "minecraft:purple_stained_glass_pane", 0xFF7B_2FBEu32, "purple_tint", fp(1.0f32, 0.55f32, 1.1f32, 0.08f32, 0.04f32, 0.1f32, 0.85f32, 1.15f32), .None))
+    fs.push(mk_filter("exposure:magenta_pane", "minecraft:magenta_stained_glass_pane", 0xFFC3_54CDu32, "magenta_tint", fp(1.1f32, 0.55f32, 0.95f32, 0.06f32, 0.03f32, 0.05f32, 0.9f32, 1.1f32), .None))
+    fs.push(mk_filter("exposure:pink_pane", "minecraft:pink_stained_glass_pane", 0xFFD8_8198u32, "pink_tint", fp(1.2f32, 0.62f32, 0.9f32, 0.1f32, 0.03f32, 0.06f32, 0.7f32, 1.1f32), .None))
+    let inv: FilterParams = FilterParams.identity()
+    inv.invert_amount = 0.8f32
+    fs.push(mk_filter("exposure:interplanar_projector", "exposure:interplanar_projector", 0xFF88_FFCCu32, "invert", inv, .None))
+    let bsod: FilterParams = fp(0.15f32, 0.15f32, 0.15f32, 0.0f32, 0.423f32, 0.756f32, 0.7f32, 1.0f32)
+    bsod.mosaic_size = 4.0f32
+    bsod.bit_resolution = 16.0f32
+    fs.push(mk_filter("exposure:broken_interplanar_projector", "exposure:broken_interplanar_projector", 0xFF00_6CC1u32, "bsod", bsod, .None))
+
+    let ls: Vec<LensDef> = Vec.with_capacity<LensDef>(4u64)
+    ls.push(LensDef {
+        id: "exposure:spyglass",
+        item_hash: content.id_hash_full("minecraft:spyglass"),
+        range: FocalRange { min_mm: 55u16, max_mm: 200u16 },
+    })
+
+    let ps: Vec<ColorPalette> = Vec.with_capacity<ColorPalette>(4u64)
+    ps.push(palette_map_colors_plus())
+    ps.push(palette_map_colors())
+
+    ExposureRegistries {
+        filters: move fs,
+        lenses: move ls,
+        palettes: move ps,
+        last_revision: 0u64,
+    }
+}
+
+/// Finds a filter's index in `reg.filters` by item `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn find_filter_by_item(reg: ExposureRegistries, item_hash: u64) -> Option<u64> {
+    if item_hash == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < reg.filters.len() {
+        if reg.filters[i].item_hash == item_hash { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a filter's `FilterParams` by shader ID, short ID, or filter ID (for `/shader apply`).
+@budget(max_heap_allocs: 0)
+pub fn find_filter_params_by_shader(reg: ExposureRegistries, shader_id: str) -> Option<FilterParams> {
+    let i: u64 = 0u64
+    while i < reg.filters.len() {
+        if reg.filters[i].shader_id == shader_id
+            || reg.filters[i].short_id == shader_id
+            || reg.filters[i].id == shader_id
+        {
+            return .Some(reg.filters[i].params)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a lens `FocalRange` for `item_hash`, returning `.None` if not a registered lens.
+@budget(max_heap_allocs: 0)
+pub fn find_lens_range(reg: ExposureRegistries, item_hash: u64) -> Option<FocalRange> {
+    if item_hash == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < reg.lenses.len() {
+        if reg.lenses[i].item_hash == item_hash { return .Some(reg.lenses[i].range) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a palette index by ID (falls back to `0` = `exposure:map_colors_plus`).
+@budget(max_heap_allocs: 0)
+pub fn find_palette_index(reg: ExposureRegistries, id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < reg.palettes.len() {
+        if reg.palettes[i].id == id { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Parses a minimal `data/<ns>/exposure/lens/<name>.json` entry.
+pub fn parse_lens_json(id: str, raw: [u8]) -> Option<LensDef> {
+    if raw.is_empty() || raw.len() > 16_384u64 { return .None }
+    let txt: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    let .Some(item_id) = json_extract_str(txt, "\"items\"") else { return .None }
+    let .Some(min_v) = json_extract_u64(txt, "\"min\"") else { return .None }
+    let .Some(max_v) = json_extract_u64(txt, "\"max\"") else { return .None }
+    if min_v < 1u64 || max_v < min_v || max_v > 1000u64 { return .None }
+    .Some(LensDef {
+        id: id.clone(),
+        item_hash: content.id_hash_full(item_id),
+        range: FocalRange { min_mm: min_v.to_u16(), max_mm: max_v.to_u16() },
+    })
+}
+
+/// Parses a minimal `data/<ns>/exposure/filter/<name>.json` entry against existing shader params.
+pub fn parse_filter_json(id: str, raw: [u8], existing: ExposureRegistries) -> Option<FilterDef> {
+    if raw.is_empty() || raw.len() > 16_384u64 { return .None }
+    let txt: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    let .Some(item_id) = json_extract_str(txt, "\"items\"") else { return .None }
+    let .Some(shader_id) = json_extract_str(txt, "\"shader\"") else { return .None }
+    let tint: u32 = match json_extract_str(txt, "\"attachment_tint\"") {
+        .Some(h) => parse_hex_argb(h) ?? 0xFFFF_FFFFu32,
+        .None => 0xFFFF_FFFFu32,
+    }
+    let params: FilterParams = find_filter_params_by_shader(existing, shader_id) ?? FilterParams.identity()
+    let ch: ColorChannel = if shader_id.contains("red_filter") { .Red }
+        else if shader_id.contains("green_filter") { .Green }
+        else if shader_id.contains("blue_filter") { .Blue }
+        else { .None }
+    .Some(FilterDef {
+        id: id.clone(),
+        item_hash: content.id_hash_full(item_id),
+        tint_argb: tint,
+        shader_id: shader_id.clone(),
+        short_id: id.clone(),
+        params: params,
+        channel: ch,
+    })
+}
+
+priv fn json_extract_str(txt: str, key: str) -> Option<str> {
+    let kp: u64 = try { txt.find(key)? } catch { std.NotFound { .. } => return .None }
+    let col: u64 = try { txt.find_from(":", kp + key.len())? } catch { std.NotFound { .. } => return .None }
+    let q1: u64 = try { txt.find_from("\"", col + 1u64)? } catch { std.NotFound { .. } => return .None }
+    let q2: u64 = try { txt.find_from("\"", q1 + 1u64)? } catch { std.NotFound { .. } => return .None }
+    if q2 <= q1 + 1u64 || q2 - q1 > 192u64 { return .None }
+    if !txt.is_char_boundary(q1 + 1u64) || !txt.is_char_boundary(q2) { return .None }
+    .Some(txt[(q1 + 1u64)..q2].clone())
+}
+
+priv fn json_extract_u64(txt: str, key: str) -> Option<u64> {
+    let kp: u64 = try { txt.find(key)? } catch { std.NotFound { .. } => return .None }
+    let col: u64 = try { txt.find_from(":", kp + key.len())? } catch { std.NotFound { .. } => return .None }
+    let i: u64 = col + 1u64
+    while i < txt.len() && (txt.byte(i) == ' ' || txt.byte(i) == '\t' || txt.byte(i) == '\r' || txt.byte(i) == '\n') {
+        i += 1u64
+    }
+    let start: u64 = i
+    while i < txt.len() && txt.byte(i) >= '0' && txt.byte(i) <= '9' {
+        i += 1u64
+    }
+    if i == start || i - start > 10u64 { return .None }
+    try { .Some(std.num.parse_u64(txt[start..i].clone())?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}

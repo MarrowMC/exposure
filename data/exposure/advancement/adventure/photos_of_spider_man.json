@@ -1,0 +1,32 @@
+{
+  "parent": "exposure:adventure/unforeseen_consequences",
+  "criteria": {
+    "photograph_spider_man": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "spider_jockey"
+      }
+    }
+  },
+  "display": {
+    "frame": "task",
+    "hidden": true,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "minecraft:cobweb"
+    },
+    "title": {
+      "translate": "advancement.exposure.photos_of_spider_man.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.photos_of_spider_man.description"
+    }
+  },
+  "requirements": [
+    [
+      "photograph_spider_man"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

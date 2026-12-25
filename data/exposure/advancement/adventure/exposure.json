@@ -1,0 +1,29 @@
+{
+  "parent": "minecraft:adventure/root",
+  "criteria": {
+    "expose_frame": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {}
+    }
+  },
+  "display": {
+    "frame": "task",
+    "hidden": false,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "exposure:camera"
+    },
+    "title": {
+      "translate": "advancement.exposure.exposure.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.exposure.description"
+    }
+  },
+  "requirements": [
+    [
+      "expose_frame"
+    ]
+  ]
+}

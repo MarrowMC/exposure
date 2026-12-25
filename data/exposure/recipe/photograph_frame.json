@@ -1,0 +1,17 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "SPS",
+    "PFP",
+    "SPS"
+  ],
+  "key": {
+    "S": "minecraft:stick",
+    "P": "#minecraft:planks",
+    "F": "minecraft:item_frame"
+  },
+  "result": {
+    "id": "exposure:photograph_frame",
+    "count": 1
+  }
+}

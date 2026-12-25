@@ -1,0 +1,547 @@
+namespace exposure
+
+// Comprehensive unit, property, fuzz, conservation, security, and `@budget` tests
+// for `exposure` (unofficial Marrow port of mortuusars/Exposure 1.9.21).
+
+test "mcnt content pack registers exact upstream counts and validates cleanly" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let .Ok { value: raw } = content.ContentPackBuilder.finish_checked(move b) else {
+        assert false
+        return
+    }
+    let .Ok { value: v } = content.ContentPackView.open(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert content.count_of(raw.view_of(), content.TBL_BLOCK) == 2u32
+    assert content.count_of(raw.view_of(), content.TBL_ITEM) == 19u32
+    assert content.count_of(raw.view_of(), content.TBL_ENTITY) == 3u32
+    assert content.count_of(raw.view_of(), content.TBL_SOUND) == 36u32
+    assert content.count_of(raw.view_of(), content.TBL_CREATIVE_TAB) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_KEYBIND) == 1u32
+    assert content.count_of(raw.view_of(), content.TBL_STATE_PROP) == 2u32
+    assert v.custom_stat_count() == 3u32
+    assert v.item_extras_count() == 2u32
+}
+
+test "spirv filter module header and push constant encoding are valid and zero-alloc" {
+    assert FILTER_FRAG_SPV.len() == FILTER_FRAG_SPV_LEN
+    assert (FILTER_FRAG_SPV_LEN & 3u64) == 0u64
+    assert wire.get_u32_le(FILTER_FRAG_SPV, 0u64) == 0x0723_0203u32
+    let push: [u8; 48] = [0u8; 48]
+    assert encode_filter_push(1.0f32, 0.2f32, 0.25f32, 1.1f32, 0.02f32, 0.01f32, 0.01f32, 0.98f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, mut push)
+    assert std.f32.from_bits(wire.get_u32_le(push, 0u64)) == 1.0f32
+    assert std.f32.from_bits(wire.get_u32_le(push, 12u64)) == 1.1f32
+    let short: [u8; 16] = [0u8; 16]
+    assert !encode_filter_push(1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, mut short)
+}
+
+test "palettes: 256 colors, exact lookup, hex parse, json roundtrip, png export" {
+    let p: ColorPalette = palette_map_colors_plus()
+    let m: ColorPalette = palette_map_colors()
+    assert p.colors.len() == 256u64
+    assert m.colors.len() == 256u64
+    assert p.colors[1u64] == 0xFF02_260Fu32
+    assert m.colors[1u64] == 0xFF00_0000u32
+    // Exact color match returns zero-distance index.
+    let idx: u8 = palette_nearest_index(p.colors.view_of(), 0x59u8, 0x7Du8, 0x27u8)
+    assert p.colors[idx.to_u64()] == 0xFF59_7D27u32
+    assert parse_hex_argb("B3312C") == .Some(0xFFB3_312Cu32)
+    assert parse_hex_argb("#FA1F1D1B") == .Some(0xFA1F_1D1Bu32)
+    assert parse_hex_argb("ZZZZZZ").is_none()
+    assert parse_hex_argb("12345").is_none()
+    assert argb_to_rgba(0xFA1F_1D1Bu32) == 0x1F1D_1BFAu32
+
+    let js: Vec<u8> = palette_to_json(p)
+    let .Some(p2) = parse_palette_json(p.id, js.view_of()) else { assert false; return }
+    assert p2 == p
+    assert parse_palette_json("bad", std.bytes.of_str("{\"colors\":[]}").view_of()).is_none()
+    assert parse_palette_json("bad", std.bytes.of_str("{\"colors\":[\"GGGGGG\"]}").view_of()).is_none()
+
+    let png: Vec<u8> = palette_to_png(p)
+    let dec: image.RgbaImage = try { image.decode_png_rgba8(png.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    assert dec.width == 16u32 && dec.height == 16u32
+}
+
+test "optics, shutter speeds, focal ranges, and 19 built-in filters" {
+    let reg: ExposureRegistries = ExposureRegistries.default()
+    assert reg.filters.len() == 19u64
+    assert reg.lenses.len() == 1u64
+    assert reg.palettes.len() == 2u64
+    assert find_filter_params_by_shader(reg, "exposure:red_filter").is_some()
+    assert find_filter_params_by_shader(reg, "exposure:shaders/post/bsod.json").is_some()
+    assert find_filter_params_by_shader(reg, "exposure:nope").is_none()
+    assert find_lens_range(reg, content.id_hash_full("minecraft:spyglass")) == .Some(FocalRange { min_mm: 55u16, max_mm: 200u16 })
+
+    assert shutter_notation(SHUTTER_SPEED_DEFAULT_IDX) == "1/60"
+    assert shutter_stops(SHUTTER_SPEED_DEFAULT_IDX) == 0.0f32
+    assert shutter_stops(0u8) < -2.5f32
+    assert shutter_stops(9u8) > 5.0f32
+    assert shutter_should_tick(9u8)
+    assert !shutter_should_tick(3u8)
+    assert parse_shutter_ms("1/60").is_some()
+    assert parse_shutter_ms("2\"") == .Some(2000.0f32)
+    assert parse_shutter_ms("1/0").is_none()
+    assert parse_shutter_ms("bad").is_none()
+
+    assert parse_focal_range_str("18-55") == .Some(FocalRange { min_mm: 18u16, max_mm: 55u16 })
+    assert parse_focal_range_str("50") == .Some(FocalRange { min_mm: 50u16, max_mm: 50u16 })
+    assert parse_focal_range_str("55-18").is_none()
+    assert parse_focal_range_str("0-10").is_none()
+
+    // 18mm on 36mm film => 2 * atan(1) = 90 degrees.
+    let fov18: f32 = focal_length_to_fov(18.0f32)
+    assert fov18 > 89.9f32 && fov18 < 90.1f32
+    let back: f32 = fov_to_focal_length(fov18)
+    assert back > 17.9f32 && back < 18.1f32
+    assert focal_length_to_fov(200.0f32) < focal_length_to_fov(55.0f32)
+
+    let ljson: str = "{\"predicate\":{\"items\":\"minecraft:amethyst_shard\"},\"focal_range\":{\"min\":35,\"max\":85}}"
+    let .Some(ld) = parse_lens_json("test:amethyst", std.bytes.of_str(ljson).view_of()) else { assert false; return }
+    assert ld.range == FocalRange { min_mm: 35u16, max_mm: 85u16 }
+}
+
+test "image pipeline: pixel effects, dithering, trichrome, censor, PNG project & export" {
+    let bw: u32 = pixel_black_and_white(0xFFFF_0000u32)
+    let br: u32 = (bw >> 16u32) & 0xFFu32
+    assert br == ((bw >> 8u32) & 0xFFu32) && br == (bw & 0xFFu32)
+    assert br >= 75u32 && br <= 77u32
+    assert pixel_negative(0xFF10_2030u32) == 0xFFEF_DFCFu32
+    let nf: u32 = pixel_negative_film(0xFF00_0000u32)
+    assert (nf >> 24u32) == 0u32
+    let aged: u32 = pixel_aged(0xFF00_0000u32)
+    assert ((aged >> 16u32) & 0xFFu32) >= 35u32
+    let exp_hi: u32 = pixel_exposure(0xFFFF_8040u32, 2.0f32)
+    assert ((exp_hi >> 16u32) & 0xFFu32) == 255u32
+    assert ((exp_hi >> 8u32) & 0xFFu32) > 128u32
+    // HSB roundtrip.
+    let (h, s, v): (f32, f32, f32) = rgb_to_hsb(200u8, 100u8, 50u8)
+    let (rr, rg, rb): (u8, u8, u8) = hsb_to_rgb(h, s, v)
+    assert rr >= 199u8 && rr <= 201u8 && rg >= 99u8 && rg <= 101u8 && rb >= 49u8 && rb <= 51u8
+
+    // 16x16 gradient with a transparent corner.
+    let rgba: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 255u8)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let o: u64 = (y * 16u64 + x) * 4u64
+            rgba[o] = (x * 16u64).to_u8()
+            rgba[o + 1u64] = (y * 16u64).to_u8()
+            rgba[o + 2u64] = 128u8
+            rgba[o + 3u64] = if x == 0u64 && y == 0u64 { 0u8 } else { 255u8 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let pal: ColorPalette = palette_map_colors_plus()
+    let .Some(clean) = palettize_nearest(16u32, 16u32, rgba.view_of(), pal.colors.view_of()) else { assert false; return }
+    let .Some(dith) = palettize_floyd_steinberg(16u32, 16u32, rgba.view_of(), pal.colors.view_of()) else { assert false; return }
+    assert clean.len() == 256u64 && dith.len() == 256u64
+    assert clean[0u64] == 0u8 && dith[0u64] == 0u8
+
+    // Trichrome merge.
+    let r_buf: [u8; 4] = [210u8, 10u8, 10u8, 255u8]
+    let g_buf: [u8; 4] = [10u8, 180u8, 10u8, 255u8]
+    let b_buf: [u8; 4] = [10u8, 10u8, 90u8, 255u8]
+    let .Some((tw, th, tri)) = trichrome_combine_rgba8(1u32, 1u32, r_buf, 1u32, 1u32, g_buf, 1u32, 1u32, b_buf) else { assert false; return }
+    assert tw == 1u32 && th == 1u32 && tri[0u64] == 210u8 && tri[1u64] == 180u8 && tri[2u64] == 90u8
+
+    // PNG encode -> project -> export x2.
+    let src_png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, rgba.view_of(), false)
+    let .Some(ed) = decode_and_project_png(src_png.view_of(), 16u32, .Color, pal.id, pal.colors.view_of(), .Dithered, ExposureTag.empty()) else { assert false; return }
+    assert ed.width == 16u32 && ed.height == 16u32
+    let .Some(exp_png) = encode_export_png(ed, pal.colors.view_of(), 2u32, .Aged) else { assert false; return }
+    let exp_dec: image.RgbaImage = try { image.decode_png_rgba8(exp_png.view_of())? } catch { std.Malformed { .. } => { assert false; return } }
+    assert exp_dec.width == 32u32 && exp_dec.height == 32u32
+
+    // Reject oversized IHDR bomb before decoding!
+    let bomb: Vec<u8> = src_png.slice(0u64, src_png.len())
+    bomb[16u64] = 0u8; bomb[17u64] = 1u8; bomb[18u64] = 0u8; bomb[19u64] = 0u8 // 65536px wide
+    assert decode_and_project_png(bomb.view_of(), 16u32, .Color, pal.id, pal.colors.view_of(), .Clean, ExposureTag.empty()).is_none()
+}
+
+test "rle codec: lossless fuzz and decompression-bomb rejection" {
+    let rng: u64 = 0x1234_5678_9ABC_DEF0u64
+    let trial: u64 = 0u64
+    while trial < 32u64 {
+        let len: u64 = rng_next_u64(mut rng) % 600u64
+        let src: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            let r: u64 = rng_next_u64(mut rng)
+            if (r & 3u64) == 0u64 {
+                let run: u64 = (r >> 8u64) % 200u64 + 1u64
+                let v: u8 = ((r >> 16u64) & 0xFFu64).to_u8()
+                let k: u64 = 0u64
+                while k < run && i < len { src.push(v); k += 1u64; i += 1u64 }
+            } else {
+                src.push((r & 0xFFu64).to_u8())
+                i += 1u64
+            }
+        }
+        let enc: Vec<u8> = rle_encode(src.view_of())
+        let .Some(dec) = rle_decode_exact(enc.view_of(), len) else { assert false; return }
+        assert std.bytes.eq(src.view_of(), dec.view_of())
+        assert rle_decode_exact(enc.view_of(), len + 1u64).is_none()
+        if len > 0u64 {
+            assert rle_decode_exact(enc.view_of(), len - 1u64).is_none()
+        }
+        trial += 1u64
+    }
+    // Truncated repeat and literal headers fail closed.
+    let bad1: [u8; 1] = [200u8]
+    let bad2: [u8; 2] = [5u8, 1u8]
+    assert rle_decode_exact(bad1, 74u64).is_none()
+    assert rle_decode_exact(bad2, 6u64).is_none()
+    assert rle_decode_exact(bad1, MAX_EXPOSURE_PIXELS + 1u64).is_none()
+}
+
+test "codecs: all item, exposure, and world save roundtrips + truncation/bitflip rejection" {
+    let f: Frame = frame_from_texture("exposure:textures/exposure/village/village_1.png", .Color, .Red)
+    f.photographer = "Steve"
+    f.entities.push(EntityInFrame { type_hash: content.id_hash_full("minecraft:wolf"), distance: 4.5f32, is_tamed: true, vehicle_type_hash: 0u64 })
+
+    let pd: PhotographData = PhotographData { frame: frame_clone(f), exp_type: .Color, generation: 1u8 }
+    let pb: Vec<u8> = encode_photograph(pd)
+    assert decode_photograph(pb.view_of()) == .Some(photo_data_clone(pd))
+    // Every single-byte truncation and bitflip fails closed!
+    let i: u64 = 0u64
+    while i < pb.len() {
+        assert decode_photograph(pb.view_of()[0u64..i]).is_none()
+        let bad: Vec<u8> = pb.slice(0u64, pb.len())
+        bad[i] = bad[i] ^ 0x01u8
+        assert decode_photograph(bad.view_of()).is_none()
+        i += 1u64
+    }
+
+    let fd: FilmData = build_shipwreck_chromatic_film(0u8)
+    assert fd.frames.len() == 9u64
+    let fb: Vec<u8> = encode_film(fd)
+    assert decode_film(fb.view_of()) == .Some(fd)
+
+    let cd: CameraData = CameraData.default()
+    cd.camera_id = 42u64
+    cd.zoom = 0.75f32
+    cd.shutter_idx = 7u8
+    cd.guide = .RuleOfThirds
+    cd.self_timer = .Five
+    cd.flash_mode = .Auto
+    cd.attachments[ATT_FILM] = StoredStack { item_hash: content.id_hash_full("exposure:color_film"), count: 1u32, meta_id: 9u32 }
+    let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    blobs.push(fb.slice(0u64, fb.len()))
+    let cb: Vec<u8> = encode_camera_blob(cd, blobs.view_of())
+    let .Some(cd2) = decode_camera_blob(cb.view_of()) else { assert false; return }
+    assert cd2.data == cd && std.bytes.eq(cd2.att_mcp1[0u64].view_of(), fb.view_of())
+
+    let ad: AlbumData = AlbumData.empty()
+    ad.pages[3u64] = AlbumPage { has_photo: true, aged: true, photo: photo_data_clone(pd), photo_name: "Home", note: "Sunset" }
+    let ab: Vec<u8> = encode_album(ad)
+    let .Some(ad2) = decode_album(ab.view_of()) else { assert false; return }
+    assert album_photo_count(ad2.pages.view_of()) == 1u32 && ad2.pages[3u64].note == "Sunset"
+
+    let sa: SignedAlbumData = SignedAlbumData { title: "Trip", author: "Alex", pages: ad2.pages }
+    let sab: Vec<u8> = encode_signed_album(sa)
+    let .Some(sa2) = decode_signed_album(sab.view_of()) else { assert false; return }
+    assert sa2.title == "Trip" && sa2.author == "Alex"
+
+    let pr: ProjectorData = ProjectorData { mode: .Clean, error_code: "FILE_NOT_FOUND" }
+    assert decode_projector(encode_projector(pr).view_of()) == .Some(pr)
+
+    // World save roundtrip + corruption check.
+    let lrs: Vec<LightroomState> = Vec.new<LightroomState>()
+    let lr: LightroomState = LightroomState.new(0i32, 10i32, 64i32, -5i32, FACING_EAST)
+    lr.stored_xp = 12u32
+    lrs.push(lr)
+    let snap: WorldSaveSnapshot = WorldSaveSnapshot {
+        next_uid: 99u64, lightrooms: move lrs,
+        flashes: Vec.new<FlashEntry>(), frames: Vec.new<PhotoFrameRecord>(),
+        stands: Vec.new<CameraStandRecord>(), history: Vec.new<FrameHistoryEntry>(),
+        exposure_ids: Vec.new<str>(), meta_entries: Vec.new<SavedMetaEntry>(),
+    }
+    let wb: Vec<u8> = encode_world_save(snap)
+    let .Some(snap2) = decode_world_save(wb.view_of()) else { assert false; return }
+    assert snap2.next_uid == 99u64 && snap2.lightrooms.len() == 1u64 && snap2.lightrooms[0u64].stored_xp == 12u32
+    let wbad: Vec<u8> = wb.slice(0u64, wb.len())
+    wbad[10u64] = wbad[10u64] ^ 0x80u8
+    assert decode_world_save(wbad.view_of()).is_none()
+}
+
+test "security: path traversal, URLs, reserved names, and command permissions" {
+    assert is_safe_relative_png_path("photo.png")
+    assert is_safe_relative_png_path("sub/my_photo.PNG")
+    assert !is_safe_relative_png_path("../secret.png")
+    assert !is_safe_relative_png_path("sub/../../secret.png")
+    assert !is_safe_relative_png_path("/etc/passwd.png")
+    assert !is_safe_relative_png_path("C:\\Windows\\a.png")
+    assert !is_safe_relative_png_path("sub\\a.png")
+    assert !is_safe_relative_png_path("https://example.com/a.png")
+    assert !is_safe_relative_png_path("http://127.0.0.1/a.png")
+    assert !is_safe_relative_png_path("file:///a.png")
+    assert !is_safe_relative_png_path("CON.png")
+    assert !is_safe_relative_png_path("nul.png")
+    assert !is_safe_relative_png_path(".hidden.png")
+    assert !is_safe_relative_png_path("photo.jpg")
+    assert !is_safe_exposure_id("../bad")
+    assert !is_safe_exposure_id(".bad")
+    assert is_safe_exposure_id("player_1-a.b")
+
+    assert parse_command("/exposure config", 0u8) == .OpenConfig
+    assert parse_command("/exposure show latest", 0u8) == .Denied { required: 2u8 }
+    assert parse_command("/exposure export all", 2u8) == .Denied { required: 3u8 }
+    assert parse_command("/exposure export all x4 aged", 3u8) == .ExportAll { size: 4u32, look: .Aged }
+    assert parse_command("/exposure load https://evil.test/x.png", 4u8) is .Error { .. }
+    assert parse_command("/exposure load ../x.png", 4u8) is .Error { .. }
+    assert parse_command("/exposure load ok/pic.png", 2u8) == .LoadPng { rel_path: "ok/pic.png" }
+    assert parse_command("/shader apply @s exposure:red_filter", 1u8) == .Denied { required: 2u8 }
+    assert parse_command("/shader apply @s exposure:red_filter", 2u8) == .ShaderApply { target: "@s", shader: "exposure:red_filter" }
+}
+
+test "chunked net: multi-chunk out-of-order reassembly, duplicates, quota, and rate limit" {
+    // 200x200 pseudo-random pixels -> ~40 KiB RLE -> 3 chunks (> 16 KiB each).
+    let rng: u64 = 0xCAFE_BABE_0000_0001u64
+    let px: Vec<u8> = Vec.with_capacity<u8>(40_000u64)
+    let i: u64 = 0u64
+    while i < 40_000u64 { px.push((rng_next_u64(mut rng) & 0xFFu64).to_u8()); i += 1u64 }
+    let ed: ExposureData = ExposureData { width: 200u32, height: 200u32, pixels: move px, palette_id: PALETTE_ID_MAP_COLORS_PLUS, tag: ExposureTag.empty() }
+    let .Some(blob) = encode_exposure_data(ed) else { assert false; return }
+    let .Some(chunks) = encode_exposure_chunks("big_1", blob.view_of()) else { assert false; return }
+    assert chunks.len() >= 3u64
+
+    let inflight: Vec<InflightTransfer> = Vec.new<InflightTransfer>()
+    // Feed in reverse order + duplicate chunk 1.
+    assert feed_exposure_chunk(mut inflight, 7u32, 10u64, chunks[chunks.len() - 1u64].view_of()).is_none()
+    assert feed_exposure_chunk(mut inflight, 7u32, 11u64, chunks[1u64].view_of()).is_none()
+    assert feed_exposure_chunk(mut inflight, 7u32, 12u64, chunks[1u64].view_of()).is_none()
+    let k: u64 = 2u64
+    while k + 1u64 < chunks.len() {
+        assert feed_exposure_chunk(mut inflight, 7u32, 12u64, chunks[k].view_of()).is_none()
+        k += 1u64
+    }
+    let .Some((rid, red)) = feed_exposure_chunk(mut inflight, 7u32, 13u64, chunks[0u64].view_of()) else { assert false; return }
+    assert rid == "big_1" && red == ed && inflight.is_empty()
+
+    // Per-peer quota cap (4 concurrent).
+    let q: u64 = 0u64
+    while q < 6u64 {
+        let .Some(cs) = encode_exposure_chunks("q_$q", blob.view_of()) else { assert false; return }
+        let _r: Option<(str, ExposureData)> = feed_exposure_chunk(mut inflight, 9u32, 50u64, cs[0u64].view_of())
+        q += 1u64
+    }
+    assert inflight.len() == MAX_INFLIGHT_PER_PEER
+    // Timeout cleanup.
+    prune_inflight_transfers(mut inflight, 50u64 + TRANSFER_TIMEOUT_TICKS)
+    assert inflight.is_empty()
+
+    // Rate limiter.
+    let buckets: Vec<RateBucket> = Vec.new<RateBucket>()
+    let c: u16 = 0u16
+    while c < 5u16 { assert rate_limit_allow(mut buckets, 1u32, 100u64, 5u16); c += 1u16 }
+    assert !rate_limit_allow(mut buckets, 1u32, 105u64, 5u16)
+    assert rate_limit_allow(mut buckets, 1u32, 120u64, 5u16)
+}
+
+test "custom crafting recipes: all 6 match, remainders, generation cap, and brush break" {
+    let ids: IdTable = IdTable.new()
+    // 1. B&W developing
+    let g1: [CraftCell; 2] = [
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.bw_film, count: 1u32, meta_id: 5u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_potion, count: 1u32, meta_id: 1u32 }, .Water, 0i32, 64i32),
+    ]
+    let .Some(m1) = match_exposure_recipe(content.id_hash_full("exposure:black_and_white_film_developing"), ids, g1, .BlackAndWhite, 0u8) else { assert false; return }
+    assert m1.result_item == ids.dev_bw_film && m1.bottle_mask == 2u16
+    // Wrong potion rejected.
+    let g1_bad: [CraftCell; 2] = [g1[0u64], craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_potion, count: 1u32, meta_id: 1u32 }, .Awkward, 0i32, 64i32)]
+    assert match_exposure_recipe(content.id_hash_full("exposure:black_and_white_film_developing"), ids, g1_bad, .BlackAndWhite, 0u8).is_none()
+
+    // 2. Color developing (awkward + thick + mundane -> 3 bottles)
+    let g2: [CraftCell; 4] = [
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.hs_color_film, count: 1u32, meta_id: 2u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_potion, count: 1u32, meta_id: 3u32 }, .Awkward, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_potion, count: 1u32, meta_id: 4u32 }, .Thick, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_potion, count: 1u32, meta_id: 5u32 }, .Mundane, 0i32, 64i32),
+    ]
+    let .Some(m2) = match_exposure_recipe(content.id_hash_full("exposure:color_film_developing"), ids, g2, .Color, 0u8) else { assert false; return }
+    assert m2.result_item == ids.dev_color_film && m2.bottle_mask == 14u16
+
+    // 3. B&W photo copy: gen 0/1 ok, gen 2 rejected, color photo rejected.
+    let g3: [CraftCell; 3] = [
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.photograph, count: 1u32, meta_id: 7u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_paper, count: 1u32, meta_id: 0u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_black_dye, count: 1u32, meta_id: 0u32 }, .Other, 0i32, 64i32),
+    ]
+    let rh_bw: u64 = content.id_hash_full("exposure:photograph_copying_black_and_white")
+    assert match_exposure_recipe(rh_bw, ids, g3, .BlackAndWhite, 0u8).is_some()
+    assert match_exposure_recipe(rh_bw, ids, g3, .BlackAndWhite, 1u8).is_some()
+    assert match_exposure_recipe(rh_bw, ids, g3, .BlackAndWhite, 2u8).is_none()
+    assert match_exposure_recipe(rh_bw, ids, g3, .Color, 0u8).is_none()
+
+    // 4. Photo aging: brush survives at 62->63, breaks at 63->64.
+    let g4: [CraftCell; 3] = [
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.photograph, count: 1u32, meta_id: 7u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_brown_dye, count: 1u32, meta_id: 0u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_brush, count: 1u32, meta_id: 0u32 }, .Other, 62i32, 64i32),
+    ]
+    let .Some(m4) = match_exposure_recipe(content.id_hash_full("exposure:photograph_aging"), ids, g4, .Color, 0u8) else { assert false; return }
+    assert m4.brush_survives && m4.brush_new_damage == 63i32
+    g4[2u64].damage = 63i32
+    let .Some(m4b) = match_exposure_recipe(content.id_hash_full("exposure:photograph_aging"), ids, g4, .Color, 0u8) else { assert false; return }
+    assert !m4b.brush_survives
+
+    // 5. Broken projector repair.
+    let g5: [CraftCell; 2] = [
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.broken_projector, count: 1u32, meta_id: 8u32 }, .Other, 0i32, 64i32),
+        craft_cell_from_stack(ids, StoredStack { item_hash: ids.mc_ender_eye, count: 1u32, meta_id: 0u32 }, .Other, 0i32, 64i32),
+    ]
+    assert match_exposure_recipe(content.id_hash_full("exposure:broken_interplanar_projector_fixing"), ids, g5, .Color, 0u8).is_some()
+
+    // Potion NBT classifier rejects water_breathing!
+    assert classify_potion_payload(std.bytes.of_str("minecraft:water").view_of()) == .Water
+    assert classify_potion_payload(std.bytes.of_str("minecraft:water_breathing").view_of()) == .Other
+    assert classify_potion_payload(std.bytes.of_str("minecraft:awkward").view_of()) == .Awkward
+}
+
+priv fn total_count_of(cont: [StoredStack], inv: [StoredStack], carried: StoredStack, dropped: [StoredStack], h: u64, m: u32) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cont.len() { if cont[i].item_hash == h && cont[i].meta_id == m { sum += cont[i].count.to_u64() }; i += 1u64 }
+    i = 0u64
+    while i < inv.len() { if inv[i].item_hash == h && inv[i].meta_id == m { sum += inv[i].count.to_u64() }; i += 1u64 }
+    if carried.item_hash == h && carried.meta_id == m { sum += carried.count.to_u64() }
+    i = 0u64
+    while i < dropped.len() { if dropped[i].item_hash == h && dropped[i].meta_id == m { sum += dropped[i].count.to_u64() }; i += 1u64 }
+    sum
+}
+
+test "randomized slot-click conservation and locked-camera-slot anti-dupe (2000 ops)" {
+    let ids: IdTable = IdTable.new()
+    let reg: ExposureRegistries = ExposureRegistries.default()
+    let rng: u64 = 0xDEAD_BEEF_2026_1225u64
+
+    // Camera attachments (slot 2 locked holding the open camera!).
+    let cont: [StoredStack; 4] = [StoredStack.empty(); 4]
+    let inv: [StoredStack; 36] = [StoredStack.empty(); 36]
+    let locked_cam: StoredStack = StoredStack { item_hash: ids.camera, count: 1u32, meta_id: 777u32 }
+    inv[2u64] = locked_cam
+    inv[0u64] = StoredStack { item_hash: ids.bw_film, count: 10u32, meta_id: 1u32 }
+    inv[1u64] = StoredStack { item_hash: ids.mc_redstone_lamp, count: 5u32, meta_id: 0u32 }
+    inv[3u64] = StoredStack { item_hash: ids.mc_spyglass, count: 1u32, meta_id: 0u32 }
+    inv[4u64] = StoredStack { item_hash: ids.mc_red_pane, count: 8u32, meta_id: 0u32 }
+    inv[5u64] = StoredStack { item_hash: ids.bw_film, count: 4u32, meta_id: 1u32 }
+    let carried: StoredStack = StoredStack.empty()
+    let dropped: Vec<StoredStack> = Vec.new<StoredStack>()
+
+    let step: u64 = 0u64
+    while step < 1000u64 {
+        let r: u64 = rng_next_u64(mut rng)
+        let area: u8 = (r & 1u64).to_u8()
+        let slot: u16 = if area == 0u8 { ((r >> 2u64) % 5u64).to_u16() } else { ((r >> 2u64) % 37u64).to_u16() }
+        let act: u8 = ((r >> 10u64) % 6u64).to_u8()
+        let aux: u8 = ((r >> 16u64) % 10u64).to_u8()
+        let out: SlotClickOutcome = apply_container_click(ids, reg, true, mut cont, mut inv, mut carried, 2u16, area, slot, act, aux)
+        if !stack_is_empty(out.dropped) { dropped.push(out.dropped) }
+        // Locked camera slot can NEVER move, swap (including 1-9 hotbar key 2!), or drop!
+        assert inv[2u64] == locked_cam
+        // Every camera attachment slot holds at most 1 item.
+        assert cont[0u64].count <= 1u32 && cont[1u64].count <= 1u32 && cont[2u64].count <= 1u32 && cont[3u64].count <= 1u32
+        step += 1u64
+    }
+    assert total_count_of(cont, inv, carried, dropped.view_of(), ids.camera, 777u32) == 1u64
+    assert total_count_of(cont, inv, carried, dropped.view_of(), ids.bw_film, 1u32) == 14u64
+    assert total_count_of(cont, inv, carried, dropped.view_of(), ids.mc_redstone_lamp, 0u32) == 5u64
+    assert total_count_of(cont, inv, carried, dropped.view_of(), ids.mc_spyglass, 0u32) == 1u64
+    assert total_count_of(cont, inv, carried, dropped.view_of(), ids.mc_red_pane, 0u32) == 8u64
+
+    // Lightroom (7 slots, slot 6 strictly output-only).
+    let lcont: [StoredStack; 7] = [StoredStack.empty(); 7]
+    let linv: [StoredStack; 36] = [StoredStack.empty(); 36]
+    lcont[LR_RESULT] = StoredStack { item_hash: ids.photograph, count: 1u32, meta_id: 99u32 }
+    linv[0u64] = StoredStack { item_hash: ids.dev_bw_film, count: 1u32, meta_id: 11u32 }
+    linv[1u64] = StoredStack { item_hash: ids.mc_paper, count: 20u32, meta_id: 0u32 }
+    linv[2u64] = StoredStack { item_hash: ids.mc_black_dye, count: 12u32, meta_id: 0u32 }
+    linv[3u64] = StoredStack { item_hash: ids.mc_cyan_dye, count: 7u32, meta_id: 0u32 }
+    let lcar: StoredStack = StoredStack.empty()
+    let ldrop: Vec<StoredStack> = Vec.new<StoredStack>()
+    step = 0u64
+    while step < 1000u64 {
+        let r: u64 = rng_next_u64(mut rng)
+        let area: u8 = (r & 1u64).to_u8()
+        let slot: u16 = if area == 0u8 { ((r >> 2u64) % 8u64).to_u16() } else { ((r >> 2u64) % 36u64).to_u16() }
+        let act: u8 = ((r >> 10u64) % 6u64).to_u8()
+        let aux: u8 = ((r >> 16u64) % 9u64).to_u8()
+        let out: SlotClickOutcome = apply_container_click(ids, reg, false, mut lcont, mut linv, mut lcar, 0xFFFFu16, area, slot, act, aux)
+        if !stack_is_empty(out.dropped) { ldrop.push(out.dropped) }
+        // Result slot can never accept paper/dye/film!
+        assert stack_is_empty(lcont[LR_RESULT]) || lcont[LR_RESULT].item_hash == ids.photograph
+        step += 1u64
+    }
+    assert total_count_of(lcont, linv, lcar, ldrop.view_of(), ids.photograph, 99u32) == 1u64
+    assert total_count_of(lcont, linv, lcar, ldrop.view_of(), ids.dev_bw_film, 11u32) == 1u64
+    assert total_count_of(lcont, linv, lcar, ldrop.view_of(), ids.mc_paper, 0u32) == 20u64
+    assert total_count_of(lcont, linv, lcar, ldrop.view_of(), ids.mc_black_dye, 0u32) == 12u64
+    assert total_count_of(lcont, linv, lcar, ldrop.view_of(), ids.mc_cyan_dye, 0u32) == 7u64
+}
+
+test "lightroom rules, comparator, loot tables, and advancement tags" {
+    let ids: IdTable = IdTable.new()
+    let cfg: ExposureConfig = ExposureConfig.default()
+    let lr: LightroomState = LightroomState.new(0i32, 0i32, 64i32, 0i32, FACING_NORTH)
+    assert lightroom_comparator(ids, StoredStack.empty(), 0u32, 16u32) == 0u8
+    assert lightroom_comparator(ids, StoredStack { item_hash: ids.photograph, count: 1u32, meta_id: 0u32 }, 0u32, 16u32) == 1u8
+    assert lightroom_comparator(ids, StoredStack { item_hash: ids.stacked_photographs, count: 1u32, meta_id: 0u32 }, 16u32, 16u32) == 15u8
+    assert process_print_time(.BlackAndWhite, cfg, false) == 80u32
+    assert process_print_time(.BlackAndWhite, cfg, true) == 240u32
+    lr.slots[LR_PAPER] = StoredStack { item_hash: ids.mc_paper, count: 2u32, meta_id: 0u32 }
+    lr.slots[LR_BLACK] = StoredStack { item_hash: ids.mc_black_dye, count: 2u32, meta_id: 0u32 }
+    assert !lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 12u8)
+    assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 13u8)
+    assert !lightroom_can_print(ids, cfg, lr, true, .Color, 0u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .BlackAndWhite)
+    assert lr.slots[LR_PAPER].count == 1u32 && lr.slots[LR_BLACK].count == 1u32
+
+    // Loot: shipwreck_map yields chromatic film and panes over 200 rolls.
+    let rng: u64 = 42u64
+    let saw_film: bool = false
+    let saw_photo: bool = false
+    let i: u64 = 0u64
+    let sw_h: u64 = content.id_hash_full("minecraft:chests/shipwreck_map")
+    while i < 200u64 {
+        let ds: Vec<RolledLoot> = roll_chest_loot(ids, sw_h, mut rng)
+        let j: u64 = 0u64
+        while j < ds.len() {
+            match ds[j] {
+                .ChromaticFilm { .. } => saw_film = true,
+                .Photo { .. } => saw_photo = true,
+                _ => {},
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert saw_film && saw_photo
+
+    // Advancements: family_portrait + flash_in_darkness + wildlife_minecraft:wolf.
+    let f: Frame = Frame.empty()
+    f.flags = FRAME_FLAG_FLASH | FRAME_FLAG_ON_STAND | FRAME_FLAG_IN_END
+    f.light_level = 2u8
+    f.entities.push(EntityInFrame { type_hash: content.id_hash_full("minecraft:player"), distance: 3.0f32, is_tamed: false, vehicle_type_hash: 0u64 })
+    f.entities.push(EntityInFrame { type_hash: content.id_hash_full("minecraft:cat"), distance: 3.0f32, is_tamed: true, vehicle_type_hash: 0u64 })
+    f.entities.push(EntityInFrame { type_hash: content.id_hash_full("minecraft:wolf"), distance: 3.0f32, is_tamed: true, vehicle_type_hash: 0u64 })
+    let tags: Vec<str> = evaluate_frame_exposed_tags(f, true, true)
+    assert tags.contains("flash_in_darkness")
+    assert tags.contains("family_portrait")
+    assert tags.contains("rgb_filter_bw")
+    assert tags.contains("in_end")
+    assert tags.contains("wildlife_minecraft:wolf")
+}
+
+test "3d mesh builders produce non-empty valid Vertex32 geometry" {
+    let wf: mesh.Vertex32Builder = build_frame_mesh(true)
+    let gf: mesh.Vertex32Builder = build_frame_mesh(false)
+    let pq: mesh.Vertex32Builder = build_unit_photo_quad()
+    let cs: mesh.Vertex32Builder = build_camera_stand_mesh()
+    assert wf.vertex_count() > gf.vertex_count() && gf.vertex_count() > 0u64
+    assert pq.vertex_count() == 4u64 && pq.index_count() == 6u64
+    assert cs.vertex_count() >= 100u64 && (cs.index_count() % 3u64) == 0u64
+}

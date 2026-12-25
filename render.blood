@@ -1,0 +1,575 @@
+namespace exposure
+
+// 3D Renderpearl/MRHI rendering for `exposure` (zero OpenGL):
+// - `PhotographFrameEntity` & `GlassPhotographFrameEntity` (1x1, 2x2, 3x3, all 6 facings,
+//   4-way photo rotation, glowing fullbright, dynamic RGBA8 photo quads via `Gpu.texture_upload_rgba8`
+//   with a bounded 32-entry LRU cache supporting BOTH bundled PNGs and live paletted `ExposureData`!)
+// - `CameraStandEntity` (4 splayed legs + base + mount textured with `camera_stand.png`,
+//   plus mounted 3D `exposure:camera` via `Gpu.world_item_draw`)
+// - `on_world_post`: fullscreen SPIR-V filter pass (`shaders/exposure_filter.frag`) via `Gpu.post_pass`
+// - `on_frame_begin`: viewfinder FOV scale, hand hide, block-outline hide, and camera-holding arm pose
+
+/// Maximum cached 3D photograph GPU `(mesh_id, tex_id)` entries.
+pub const PHOTO_TEX_CACHE_CAP: u64 = 32u64
+
+/// One cached 3D photograph quad mesh + uploaded RGBA8 texture.
+@derive(Copy, Eq)
+pub struct CachedPhotoGpu {
+    /// Cache key `xxh64(identifier) ^ (aged<<1) ^ (censored<<2) ^ (is_tex<<3)`.
+    pub key: u64
+    /// Dedicated 4-vertex unit quad `mesh_id` (so multiple photos in one frame keep distinct textures).
+    pub mesh_id: u32
+    /// Uploaded RGBA8 `tex_id`.
+    pub tex_id: u32
+    /// Last-used frame/tick counter for LRU eviction.
+    pub last_used: u64
+    /// True if decoding failed (avoid retrying every frame).
+    pub failed: bool
+}
+
+/// Client-side GPU handle cache (destroyed on `on_shutdown` and `/exposure debug clear_rendering_cache`).
+pub struct ExposureRenderCache {
+    /// Wooden frame unit mesh (`1x1`, facing `+Z`, flush at `z = -0.5`).
+    pub wood_frame_mesh: u32
+    /// Wooden frame texture (`photograph_frame_small.png`).
+    pub wood_frame_tex: u32
+    /// Glass frame unit mesh (`1x1`, facing `+Z`).
+    pub glass_frame_mesh: u32
+    /// Glass frame texture (`glass_photograph_frame_small.png`).
+    pub glass_frame_tex: u32
+    /// Camera stand tripod mesh (feet at `y = 0`).
+    pub stand_mesh: u32
+    /// Camera stand texture (`camera_stand.png`).
+    pub stand_tex: u32
+    /// True if static mesh upload was already attempted and failed.
+    pub static_failed: bool
+    /// LRU cache of uploaded 3D photograph textures + unit quads.
+    pub photos: Vec<CachedPhotoGpu>
+    /// Monotonic LRU stamp.
+    pub stamp: u64
+    /// True if viewfinder camera overrides (FOV/hand/outline) are currently applied.
+    pub vf_overrides_applied: bool
+    /// Pending exposure IDs requested from server (deduped so we do not spam `C2S_EXPOSURE_REQUEST`).
+    pub requested_ids: Vec<str>
+}
+
+/// Creates an empty `ExposureRenderCache`.
+pub fn ExposureRenderCache.new() -> ExposureRenderCache {
+    ExposureRenderCache {
+        wood_frame_mesh: 0u32,
+        wood_frame_tex: 0u32,
+        glass_frame_mesh: 0u32,
+        glass_frame_tex: 0u32,
+        stand_mesh: 0u32,
+        stand_tex: 0u32,
+        static_failed: false,
+        photos: Vec.new<CachedPhotoGpu>(),
+        stamp: 0u64,
+        vf_overrides_applied: false,
+        requested_ids: Vec.new<str>(),
+    }
+}
+
+/// Clears only cached dynamic/static 3D photograph textures (for `/exposure debug clear_rendering_cache`).
+pub fn render_clear_photo_cache(mut c: ExposureRenderCache) needs { marrow.Gpu } {
+    let i: u64 = 0u64
+    while i < c.photos.len() {
+        if c.photos[i].mesh_id != 0u32 {
+            let _: bool = marrow.Gpu.mesh_unregister(c.photos[i].mesh_id)
+        }
+        if c.photos[i].tex_id != 0u32 {
+            let _: bool = marrow.Gpu.tex_destroy(c.photos[i].tex_id)
+        }
+        i += 1u64
+    }
+    c.photos.clear()
+    c.requested_ids.clear()
+}
+
+/// Invalidates cached GPU entries matching `exposure_id`.
+pub fn render_invalidate_exposure(mut c: ExposureRenderCache, exposure_id: str) needs { marrow.Gpu } {
+    let base: u64 = std.hash.xxh64(exposure_id, 0u64) & 0xFFFF_FFFF_FFFF_FFF0u64
+    let i: u64 = 0u64
+    while i < c.photos.len() {
+        if (c.photos[i].key & 0xFFFF_FFFF_FFFF_FFF0u64) == base {
+            if c.photos[i].mesh_id != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.photos[i].mesh_id) }
+            if c.photos[i].tex_id != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.photos[i].tex_id) }
+            let _old: Option<CachedPhotoGpu> = try { .Some(c.photos.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Releases all GPU resources and clears viewfinder camera overrides.
+pub fn render_destroy_all(mut c: ExposureRenderCache) needs { marrow.Gpu } {
+    render_clear_photo_cache(mut c)
+    if c.wood_frame_mesh != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.wood_frame_mesh); c.wood_frame_mesh = 0u32 }
+    if c.wood_frame_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.wood_frame_tex); c.wood_frame_tex = 0u32 }
+    if c.glass_frame_mesh != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.glass_frame_mesh); c.glass_frame_mesh = 0u32 }
+    if c.glass_frame_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.glass_frame_tex); c.glass_frame_tex = 0u32 }
+    if c.stand_mesh != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.stand_mesh); c.stand_mesh = 0u32 }
+    if c.stand_tex != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.stand_tex); c.stand_tex = 0u32 }
+    c.static_failed = false
+    if c.vf_overrides_applied {
+        marrow.Gpu.set_fov(1.0f32)
+        let _: bool = marrow.Gpu.set_hand_hidden(false)
+        let _: bool = marrow.Gpu.set_block_outline_hidden(false)
+        c.vf_overrides_applied = false
+    }
+}
+
+priv fn load_asset_png(asset_path: str) -> Option<image.RgbaImage> needs { marrow.Assets } {
+    let h: u64 = content.id_hash_full(asset_path)
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Assets.read_asset(h, mut probe)
+    if need <= 0i64 || need > 524_288i64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Assets.read_asset(h, mut buf.view_of_mut())
+    if got != need { return .None }
+    try { .Some(image.decode_png_rgba8(buf.view_of())?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn upload_mesh_and_tex(name: str, vb: mesh.Vertex32Builder, w: u32, h: u32, rgba: [u8]) -> (u32, u32) needs { marrow.Gpu } {
+    if vb.verts.is_empty() || vb.indices.is_empty() || w == 0u32 || h == 0u32 {
+        return (0u32, 0u32)
+    }
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(w, h, rgba, marrow.TEX_FLAG_NEAREST)
+    if tid == 0u32 { return (0u32, 0u32) }
+    let mid: u32 = marrow.Gpu.mesh_upload_v32(content.id_hash_full(name), vb.verts.view_of(), vb.indices.view_of(), 0u32)
+    if mid == 0u32 {
+        let _: bool = marrow.Gpu.tex_destroy(tid)
+        return (0u32, 0u32)
+    }
+    if !marrow.Gpu.mesh_set_texture(mid, tid) {
+        let _: bool = marrow.Gpu.mesh_unregister(mid)
+        let _: bool = marrow.Gpu.tex_destroy(tid)
+        return (0u32, 0u32)
+    }
+    (mid, tid)
+}
+
+/// Builds a `1x1` photograph frame mesh in block space (`[-0.5, 0.5]` XY, `z = [-0.5, -0.4375]`),
+/// facing `+Z` (south), with 4 `2px` rails and a recessed backing plate mapped to `photograph_frame_small.png`.
+pub fn build_frame_mesh(include_back: bool) -> mesh.Vertex32Builder {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(128u64, 192u64)
+    // In `photograph_frame_small.png` (32x32, UV 0..16 scaled to 0..1), the front 16x16 face is [0..0.5, 0..0.5].
+    let uv_top: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.new(0.0f32, 0.0f32, 0.5f32, 0.0625f32))
+    let uv_bot: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.new(0.0f32, 0.4375f32, 0.5f32, 0.5f32))
+    let uv_side: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.new(0.0f32, 0.0625f32, 0.0625f32, 0.4375f32))
+    let uv_back: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.new(0.0625f32, 0.0625f32, 0.4375f32, 0.4375f32))
+    // `emit_box_px` takes coordinates in 1/16-block pixels; center is `(0, 0, 0)`, wall is `z = -8`.
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -8.0f32, -8.0f32, -8.0f32, 8.0f32, -6.0f32, -7.0f32, uv_bot, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -8.0f32, 6.0f32, -8.0f32, 8.0f32, 8.0f32, -7.0f32, uv_top, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -8.0f32, -6.0f32, -8.0f32, -6.0f32, 6.0f32, -7.0f32, uv_side, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, 6.0f32, -6.0f32, -8.0f32, 8.0f32, 6.0f32, -7.0f32, uv_side, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    if include_back {
+        let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -6.0f32, -6.0f32, -8.0f32, 6.0f32, 6.0f32, -7.6f32, uv_back, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    }
+    b
+}
+
+/// Builds a centered unit quad (`[-0.5, 0.5]` XY at `z = 0`) facing `+Z` (CCW `[TL, BL, BR, TR]`).
+pub fn build_unit_photo_quad() -> mesh.Vertex32Builder {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(4u64, 6u64)
+    let uv: mesh.SpriteUv = mesh.SpriteUv.new(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(
+        mut b,
+        [-0.5f32, 0.5f32, 0.0f32],
+        [-0.5f32, -0.5f32, 0.0f32],
+        [0.5f32, -0.5f32, 0.0f32],
+        [0.5f32, 0.5f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        uv,
+        0u8,
+        0u8,
+    )
+    b
+}
+
+priv fn emit_rotated_leg(
+    mut b: mesh.Vertex32Builder,
+    x0: f32, y0: f32, z0: f32,
+    x1: f32, y1: f32, z1: f32,
+    ox: f32, oy: f32, oz: f32,
+    axis_x: bool,
+    angle_deg: f32,
+    uv: mesh.SpriteUv,
+) {
+    let rad: f32 = angle_deg * 0.0174532925f32
+    let ca: f32 = std.f32.cos(rad)
+    let sa: f32 = std.f32.sin(rad)
+    // Helper transforms pixel coords (centered at x=8, z=8, y=0) into block units.
+    let s: f32 = 1.0f32 / 16.0f32
+    let c000: [f32; 3] = rot_pt(x0, y0, z0, ox, oy, oz, axis_x, ca, sa, s)
+    let c100: [f32; 3] = rot_pt(x1, y0, z0, ox, oy, oz, axis_x, ca, sa, s)
+    let c110: [f32; 3] = rot_pt(x1, y1, z0, ox, oy, oz, axis_x, ca, sa, s)
+    let c010: [f32; 3] = rot_pt(x0, y1, z0, ox, oy, oz, axis_x, ca, sa, s)
+    let c001: [f32; 3] = rot_pt(x0, y0, z1, ox, oy, oz, axis_x, ca, sa, s)
+    let c101: [f32; 3] = rot_pt(x1, y0, z1, ox, oy, oz, axis_x, ca, sa, s)
+    let c111: [f32; 3] = rot_pt(x1, y1, z1, ox, oy, oz, axis_x, ca, sa, s)
+    let c011: [f32; 3] = rot_pt(x0, y1, z1, ox, oy, oz, axis_x, ca, sa, s)
+    // South (+Z), North (-Z), East (+X), West (-X), Up (+Y), Down (-Y)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(mut b, c011, c001, c101, c111, [0.0f32, 0.0f32, 1.0f32], uv, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(mut b, c110, c100, c000, c010, [0.0f32, 0.0f32, -1.0f32], uv, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(mut b, c111, c101, c100, c110, [1.0f32, 0.0f32, 0.0f32], uv, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(mut b, c010, c000, c001, c011, [-1.0f32, 0.0f32, 0.0f32], uv, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(mut b, c010, c011, c111, c110, [0.0f32, 1.0f32, 0.0f32], uv, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_quad(mut b, c001, c000, c100, c101, [0.0f32, -1.0f32, 0.0f32], uv, 0u8, 0u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rot_pt(x: f32, y: f32, z: f32, ox: f32, oy: f32, oz: f32, axis_x: bool, ca: f32, sa: f32, s: f32) -> [f32; 3] {
+    let dx: f32 = x - ox
+    let dy: f32 = y - oy
+    let dz: f32 = z - oz
+    if axis_x {
+        let ny: f32 = dy * ca - dz * sa + oy
+        let nz: f32 = dy * sa + dz * ca + oz
+        [(x - 8.0f32) * s, ny * s, (nz - 8.0f32) * s]
+    } else {
+        let nx: f32 = dx * ca - dy * sa + ox
+        let ny: f32 = dx * sa + dy * ca + oy
+        [(nx - 8.0f32) * s, ny * s, (z - 8.0f32) * s]
+    }
+}
+
+/// Builds the `CameraStandEntity` 4-leg tripod + base + mount post mesh (matching `camera_stand.json`).
+pub fn build_camera_stand_mesh() -> mesh.Vertex32Builder {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(192u64, 288u64)
+    let leg_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.0f32, 0.0f32, 0.0625f32, 0.625f32)
+    emit_rotated_leg(mut b, 7.2f32, -0.5f32, 8.4f32, 8.8f32, 16.4f32, 10.0f32, 8.0f32, 15.0f32, 9.0f32, true, -22.5f32, leg_uv)
+    emit_rotated_leg(mut b, 7.2f32, -0.5f32, 6.0f32, 8.8f32, 16.4f32, 7.6f32, 8.0f32, 15.0f32, 7.0f32, true, 22.5f32, leg_uv)
+    emit_rotated_leg(mut b, 8.4f32, -0.5f32, 7.2f32, 10.0f32, 16.4f32, 8.8f32, 9.0f32, 15.0f32, 8.0f32, false, 22.5f32, leg_uv)
+    emit_rotated_leg(mut b, 6.0f32, -0.5f32, 7.2f32, 7.6f32, 16.4f32, 8.8f32, 7.0f32, 15.0f32, 8.0f32, false, -22.5f32, leg_uv)
+    let base_uv: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.new(0.28125f32, 0.03125f32, 0.40625f32, 0.15625f32))
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -2.0f32, 16.0f32, -2.0f32, 2.0f32, 17.0f32, 2.0f32, base_uv, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -1.0f32, 17.0f32, -1.0f32, 1.0f32, 19.5f32, 1.0f32, base_uv, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    let _: u32 = mesh.Vertex32Builder.emit_box_px(mut b, -2.5f32, 19.5f32, -2.5f32, 2.5f32, 20.5f32, 2.5f32, base_uv, mesh.FACE_MASK_ALL, 0u8, 0u8)
+    b
+}
+
+priv fn ensure_static_meshes(mut c: ExposureRenderCache) needs { marrow.Assets, marrow.Gpu } {
+    if c.static_failed || (c.wood_frame_mesh != 0u32 && c.stand_mesh != 0u32) {
+        return
+    }
+    if c.wood_frame_mesh == 0u32 {
+        if load_asset_png("assets/exposure/textures/block/photograph_frame_small.png") is .Some(img) {
+            let vb: mesh.Vertex32Builder = build_frame_mesh(true)
+            let (m, t): (u32, u32) = upload_mesh_and_tex("exposure:mesh/photo_frame_wood", vb, img.width, img.height, img.pixels.view_of())
+            c.wood_frame_mesh = m
+            c.wood_frame_tex = t
+        }
+    }
+    if c.glass_frame_mesh == 0u32 {
+        if load_asset_png("assets/exposure/textures/block/glass_photograph_frame_small.png") is .Some(img) {
+            let vb: mesh.Vertex32Builder = build_frame_mesh(false)
+            let (m, t): (u32, u32) = upload_mesh_and_tex("exposure:mesh/photo_frame_glass", vb, img.width, img.height, img.pixels.view_of())
+            c.glass_frame_mesh = m
+            c.glass_frame_tex = t
+        }
+    }
+    if c.stand_mesh == 0u32 {
+        if load_asset_png("assets/exposure/textures/block/camera_stand.png") is .Some(img) {
+            let vb: mesh.Vertex32Builder = build_camera_stand_mesh()
+            let (m, t): (u32, u32) = upload_mesh_and_tex("exposure:mesh/camera_stand", vb, img.width, img.height, img.pixels.view_of())
+            c.stand_mesh = m
+            c.stand_tex = t
+        }
+    }
+    if c.wood_frame_mesh == 0u32 && c.stand_mesh == 0u32 {
+        c.static_failed = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quat_axis_deg(ax: f32, ay: f32, az: f32, deg: f32) -> [f32; 4] {
+    let h: f32 = deg * (3.14159265f32 / 360.0f32)
+    let s: f32 = std.f32.sin(h)
+    [ax * s, ay * s, az * s, std.f32.cos(h)]
+}
+
+/// Returns the quaternion rotating local `+Z` to outward 6-way `facing` (`DIR_*`).
+@budget(max_heap_allocs: 0)
+pub fn facing_to_quat(facing: u8) -> [f32; 4] {
+    if facing == DIR_SOUTH { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    else if facing == DIR_NORTH { quat_axis_deg(0.0f32, 1.0f32, 0.0f32, 180.0f32) }
+    else if facing == DIR_EAST { quat_axis_deg(0.0f32, 1.0f32, 0.0f32, 90.0f32) }
+    else if facing == DIR_WEST { quat_axis_deg(0.0f32, 1.0f32, 0.0f32, -90.0f32) }
+    else if facing == DIR_UP { quat_axis_deg(1.0f32, 0.0f32, 0.0f32, -90.0f32) }
+    else { quat_axis_deg(1.0f32, 0.0f32, 0.0f32, 90.0f32) }
+}
+
+/// Returns the world-space center `(cx, cy, cz)` of a `PhotoFrameRecord` (handles 1x1, 2x2, 3x3).
+@budget(max_heap_allocs: 0)
+pub fn photo_frame_center(f: PhotoFrameRecord) -> (f64, f64, f64) {
+    let bx: f64 = f.x.to_f64() + 0.5f64
+    let by: f64 = f.y.to_f64() + 0.5f64
+    let bz: f64 = f.z.to_f64() + 0.5f64
+    if f.size != 1u8 {
+        return (bx, by, bz)
+    }
+    // 2x2 shifts +0.5 along frame right and +0.5 along frame up (matching HangingEntity offset).
+    if f.facing == DIR_SOUTH { (bx + 0.5f64, by + 0.5f64, bz) }
+    else if f.facing == DIR_NORTH { (bx - 0.5f64, by + 0.5f64, bz) }
+    else if f.facing == DIR_EAST { (bx, by + 0.5f64, bz - 0.5f64) }
+    else if f.facing == DIR_WEST { (bx, by + 0.5f64, bz + 0.5f64) }
+    else { (bx + 0.5f64, by, bz + 0.5f64) }
+}
+
+priv fn ensure_photo_mesh(
+    mut c: ExposureRenderCache,
+    frame: Frame,
+    aged: bool,
+    censored: bool,
+    reg: ExposureRegistries,
+    exposures: Map<str, ExposureData>,
+    mut to_request: Vec<str>,
+) -> u32 needs { marrow.Assets, marrow.Gpu } {
+    if frame.identifier.is_empty() { return 0u32 }
+    let is_tex: bool = frame_is_texture(frame)
+    let key: u64 = (std.hash.xxh64(frame.identifier, 0u64) & 0xFFFF_FFFF_FFFF_FFF0u64)
+        | (if aged { 1u64 } else { 0u64 })
+        | (if censored { 2u64 } else { 0u64 })
+        | (if is_tex { 4u64 } else { 0u64 })
+    c.stamp += 1u64
+    let i: u64 = 0u64
+    while i < c.photos.len() {
+        if c.photos[i].key == key {
+            c.photos[i].last_used = c.stamp
+            return if c.photos[i].failed { 0u32 } else { c.photos[i].mesh_id }
+        }
+        i += 1u64
+    }
+
+    let img_opt: Option<(u32, u32, Vec<u8>)> = if is_tex {
+        match resloc_to_asset_path(frame.identifier) {
+            .Some(ap) => match load_asset_png(ap) {
+                .Some(im) => {
+                    let px: Vec<u8> = im.pixels.slice(0u64, im.pixels.len())
+                    if aged {
+                        let n: u64 = px.len() / 4u64
+                        let k: u64 = 0u64
+                        while k < n {
+                            let o: u64 = k * 4u64
+                            let a0: u32 = (px[o + 3u64].to_u32() << 24u32) | (px[o].to_u32() << 16u32) | (px[o + 1u64].to_u32() << 8u32) | px[o + 2u64].to_u32()
+                            let ac: u32 = pixel_aged(a0)
+                            px[o] = ((ac >> 16u32) & 0xFFu32).to_u8()
+                            px[o + 1u64] = ((ac >> 8u32) & 0xFFu32).to_u8()
+                            px[o + 2u64] = (ac & 0xFFu32).to_u8()
+                            k += 1u64
+                        }
+                    }
+                    .Some((im.width, im.height, move px))
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        match exposures.get_view(frame.identifier) {
+            .Some(ed) => {
+                let pi: u64 = find_palette_index(reg, ed.palette_id)
+                let lk: ExportLook = if aged { .Aged } else { .Regular }
+                match paletted_to_rgba8(ed, reg.palettes[pi].colors.view_of(), lk, censored) {
+                    .Some(rgba) => .Some((ed.width, ed.height, move rgba)),
+                    .None => .None,
+                }
+            },
+            .None => {
+                if !c.requested_ids.contains(frame.identifier) && c.requested_ids.len() < 64u64 {
+                    c.requested_ids.push(frame.identifier.clone())
+                    to_request.push(frame.identifier.clone())
+                }
+                return 0u32
+            },
+        }
+    }
+
+    // Evict LRU if full.
+    if c.photos.len() >= PHOTO_TEX_CACHE_CAP {
+        let lru_i: u64 = 0u64
+        let j: u64 = 1u64
+        while j < c.photos.len() {
+            if c.photos[j].last_used < c.photos[lru_i].last_used { lru_i = j }
+            j += 1u64
+        }
+        if c.photos[lru_i].mesh_id != 0u32 { let _: bool = marrow.Gpu.mesh_unregister(c.photos[lru_i].mesh_id) }
+        if c.photos[lru_i].tex_id != 0u32 { let _: bool = marrow.Gpu.tex_destroy(c.photos[lru_i].tex_id) }
+        let _old: Option<CachedPhotoGpu> = try { .Some(c.photos.swap_remove(lru_i)?) } catch { std.NotFound { .. } => .None }
+    }
+
+    let .Some((w, h, rgba)) = img_opt else {
+        c.photos.push(CachedPhotoGpu { key: key, mesh_id: 0u32, tex_id: 0u32, last_used: c.stamp, failed: true })
+        return 0u32
+    }
+    let vb: mesh.Vertex32Builder = build_unit_photo_quad()
+    let (mid, tid): (u32, u32) = upload_mesh_and_tex("exposure:mesh/photo_$key", vb, w, h, rgba.view_of())
+    let failed: bool = mid == 0u32
+    c.photos.push(CachedPhotoGpu { key: key, mesh_id: mid, tex_id: tid, last_used: c.stamp, failed: failed })
+    mid
+}
+
+/// Renders all visible `PhotoFrameRecord`s and `CameraStandRecord`s in `on_world_render_instanced`.
+/// Returns any missing `exposure_id`s to request from the server.
+pub fn render_world_entities(
+    mut c: ExposureRenderCache,
+    cfg: ExposureConfig,
+    reg: ExposureRegistries,
+    frames: [PhotoFrameRecord],
+    stands: [CameraStandRecord],
+    exposures: Map<str, ExposureData>,
+    local_uuid_hi: u64,
+    local_uuid_lo: u64,
+) -> Vec<str> needs { marrow.Assets, marrow.Gpu, marrow.WorldRead } {
+    let to_req: Vec<str> = Vec.new<str>()
+    if frames.is_empty() && stands.is_empty() { return to_req }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return to_req
+    }
+    ensure_static_meshes(mut c)
+    let max_d: f64 = cfg.photo_frame_culling_distance.to_f64()
+    let max_d2: f64 = max_d * max_d
+    let full_uv: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+
+    // 1. Photograph frames.
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let f: PhotoFrameRecord = photo_frame_clone(frames[i])
+        if f.dim == cam.dim {
+            let (cx, cy, cz): (f64, f64, f64) = photo_frame_center(f)
+            let dx: f64 = cx - cam.x
+            let dy: f64 = cy - cam.y
+            let dz: f64 = cz - cam.z
+            if dx * dx + dy * dy + dz * dz <= max_d2 {
+                let (bl0, sl0): (u8, u8) = marrow.WorldRead.light_at(f.dim, f.x, f.y, f.z)
+                let bl: u8 = if f.glowing { 15u8 } else { bl0 }
+                let sl: u8 = if f.glowing { 15u8 } else { sl0 }
+                let mflag: u16 = if f.glowing { marrow.MESH_FLAG_UNSHADED } else { marrow.MESH_FLAG_WORLD_LIT }
+                let span: f32 = (f.size.to_u32() + 1u32).to_f32()
+                let q: [f32; 4] = facing_to_quat(f.facing)
+
+                // Draw frame border (glass frame hides its border once a photograph is inserted).
+                let show_border: bool = !(f.is_glass && f.has_photo)
+                let fm: u32 = if f.is_glass { c.glass_frame_mesh } else { c.wood_frame_mesh }
+                if show_border && fm != 0u32 {
+                    let inst: [marrow.MeshInstance; 1] = [marrow.MeshInstance {
+                        rel_pos_sx: [dx.to_f32(), dy.to_f32(), dz.to_f32(), span],
+                        quat: q,
+                        scale_yz: [span, 1.0f32],
+                        uv_rect: full_uv,
+                        rgba_le: 0xFFFF_FFFFu32,
+                        light_mat: [marrow.pack_mesh_light(bl), marrow.pack_mesh_light(sl), 0u8, 255u8],
+                        meta: [0u16, 0u16, if f.is_glass { mflag | marrow.MESH_FLAG_CUTOUT } else { mflag }, 0u16],
+                    }]
+                    marrow.Gpu.mesh_draw_instanced(fm, inst)
+                }
+
+                // Draw mounted photograph quad.
+                if f.has_photo {
+                    let is_other: bool = (f.photo.frame.photographer_uuid_hi != 0u64 || f.photo.frame.photographer_uuid_lo != 0u64)
+                        && (f.photo.frame.photographer_uuid_hi != local_uuid_hi || f.photo.frame.photographer_uuid_lo != local_uuid_lo)
+                    let is_proj: bool = (f.photo.frame.flags & FRAME_FLAG_PROJECTED) != 0u16
+                    let censor: bool = is_other && (cfg.censor_all_by_others || (cfg.censor_projected_by_others && is_proj))
+                    let pm: u32 = ensure_photo_mesh(mut c, f.photo.frame, f.photo_aged, censor, reg, exposures, mut to_req)
+                    if pm != 0u32 {
+                        let (nx, ny, nz): (i32, i32, i32) = dir_normal(f.facing)
+                        let z_off: f64 = -0.465f64 + (cfg.photo_frame_image_offset.to_f64() * 0.01f64)
+                        let px: f32 = (dx + nx.to_f64() * z_off).to_f32()
+                        let py: f32 = (dy + ny.to_f64() * z_off).to_f32()
+                        let pz: f32 = (dz + nz.to_f64() * z_off).to_f32()
+                        let p_span: f32 = if f.is_glass { span } else { span * 0.75f32 }
+                        let rot_q: [f32; 4] = quat_axis_deg(0.0f32, 0.0f32, 1.0f32, -(f.rotation.to_f32() * 90.0f32))
+                        let pq: [f32; 4] = quat_mul(q, rot_q)
+                        let pinst: [marrow.MeshInstance; 1] = [marrow.MeshInstance {
+                            rel_pos_sx: [px, py, pz, p_span],
+                            quat: pq,
+                            scale_yz: [p_span, 1.0f32],
+                            uv_rect: full_uv,
+                            rgba_le: 0xFFFF_FFFFu32,
+                            light_mat: [marrow.pack_mesh_light(bl), marrow.pack_mesh_light(sl), 0u8, 255u8],
+                            meta: [0u16, 0u16, if f.glowing { marrow.MESH_FLAG_UNSHADED } else { marrow.MESH_FLAG_UNSHADED | marrow.MESH_FLAG_WORLD_LIT }, 0u16],
+                        }]
+                        marrow.Gpu.mesh_draw_instanced(pm, pinst)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // 2. Camera stands + mounted 3D camera items.
+    let cam_items: Vec<marrow.WorldItemInstance> = Vec.new<marrow.WorldItemInstance>()
+    i = 0u64
+    while i < stands.len() {
+        let s: CameraStandRecord = stands[i]
+        if s.dim == cam.dim {
+            let dx: f64 = s.x - cam.x
+            let dy: f64 = s.y - cam.y
+            let dz: f64 = s.z - cam.z
+            if dx * dx + dy * dy + dz * dz <= 4096.0f64 {
+                let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(s.dim, std.f64.floor(s.x).to_i32(), std.f64.floor(s.y + 0.5f64).to_i32(), std.f64.floor(s.z).to_i32())
+                let yq: [f32; 4] = quat_axis_deg(0.0f32, 1.0f32, 0.0f32, -s.yaw)
+                if c.stand_mesh != 0u32 {
+                    let inst: [marrow.MeshInstance; 1] = [marrow.MeshInstance {
+                        rel_pos_sx: [dx.to_f32(), dy.to_f32(), dz.to_f32(), 1.0f32],
+                        quat: yq,
+                        scale_yz: [1.0f32, 1.0f32],
+                        uv_rect: full_uv,
+                        rgba_le: 0xFFFF_FFFFu32,
+                        light_mat: [marrow.pack_mesh_light(bl), marrow.pack_mesh_light(sl), 0u8, 255u8],
+                        meta: [0u16, 0u16, marrow.MESH_FLAG_WORLD_LIT, 0u16],
+                    }]
+                    marrow.Gpu.mesh_draw_instanced(c.stand_mesh, inst)
+                }
+                if !stack_is_empty(s.camera) {
+                    let pq: [f32; 4] = quat_axis_deg(1.0f32, 0.0f32, 0.0f32, s.pitch)
+                    let cq: [f32; 4] = quat_mul(quat_axis_deg(0.0f32, 1.0f32, 0.0f32, 180.0f32 - s.yaw), pq)
+                    cam_items.push(marrow.WorldItemInstance {
+                        item_hash: s.camera.item_hash,
+                        meta_id: s.camera.meta_id,
+                        display_ctx: marrow.ITEM_DISPLAY_NONE,
+                        space: marrow.WORLD_ITEM_SPACE_WORLD,
+                        block_light: bl,
+                        sky_light: sl,
+                        pos: [s.x, s.y + 1.52f64, s.z],
+                        quat: cq,
+                        scale: [1.0f32, 1.0f32, 1.0f32],
+                        flags: 0u16,
+                        pad: 0u16,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !cam_items.is_empty() {
+        let _: u32 = marrow.Gpu.world_item_draw(cam_items.view_of())
+    }
+    to_req
+}
+
+/// Submits the fullscreen SPIR-V filter post-pass when `params` is active (call from `on_world_post`).
+pub fn submit_filter_post_pass(params: FilterParams, bw_mix: f32) needs { marrow.Gpu } {
+    let push: [u8; 48] = [0u8; 48]
+    if !encode_filter_push(
+        params.mul_r, params.mul_g, params.mul_b, params.saturation,
+        params.add_r, params.add_g, params.add_b, params.contrast,
+        params.invert_amount, params.mosaic_size, params.bit_resolution, bw_mix,
+        mut push,
+    ) {
+        return
+    }
+    let _: u32 = marrow.Gpu.post_pass(100i32, 0u8, false, FILTER_FRAG_SPV, push)
+}

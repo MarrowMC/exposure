@@ -1,0 +1,17 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "exposure:photograph_copying_black_and_white",
+  "category": "misc",
+  "pattern": [
+    "QPB"
+  ],
+  "key": {
+    "Q": "exposure:photograph",
+    "P": "#exposure:photo_papers",
+    "B": "#exposure:black_printing_dyes"
+  },
+  "result": {
+    "id": "exposure:photograph",
+    "count": 1
+  }
+}

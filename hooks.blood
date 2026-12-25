@@ -1,0 +1,2345 @@
+namespace exposure
+
+// Marrow SDK v3 hook entrypoints for `exposure`.
+// Every hook claims an 8-byte `std.Box<LiveState>` via `marrow.StateLease`
+// so stack frames stay tiny on Windows JVM's 1 MiB render thread.
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<LiveState>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<LiveState>>() { std.Box.new<LiveState>(LiveState.new()) }
+}
+
+/// One-time mod initialization hook (`.Init`).
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let seed: u64 = marrow.Core.rng_seed()
+    if seed != 0u64 { sl[0u64].rng = seed ^ 0x4558_5032_3032_3601u64 }
+    sl[0u64].cfg = config_load()
+    ui_reset_session(mut sl[0u64].ui)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+    marrow.Core.log(.Info, "[exposure] initialized (unofficial Marrow port of Exposure 1.9.21)")
+}
+
+/// One-time mod shutdown hook (`.Shutdown`).
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.Save } {
+    if claim_state() is .Some(lease) {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if sl[0u64].dirty { persist_world_state(mut sl[0u64]) }
+        if sl[0u64].ui.cfg_dirty || sl[0u64].ui.pending_save_cfg {
+            config_save(sl[0u64].cfg)
+        }
+        ui_reset_session(mut sl[0u64].ui)
+        sl[0u64].sessions.clear()
+        sl[0u64].active_cams.clear()
+        render_destroy_all(mut sl[0u64].render)
+        marrow.state_release<std.Box<LiveState>>(move lease)
+    }
+    marrow.state_drop<std.Box<LiveState>>()
+}
+
+/// Config / datapack reload hook (`.ConfigReload`).
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Data } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].cfg = config_load()
+    reload_data_registries(mut sl[0u64].reg)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn reload_data_registries(mut reg: ExposureRegistries) needs { marrow.Data } {
+    let rev: u64 = marrow.Data.data_revision()
+    if rev == reg.last_revision && rev != 0u64 { return }
+    let fresh: ExposureRegistries = ExposureRegistries.default()
+    fresh.last_revision = rev
+    // Overlay datapack color palettes.
+    let p_ids: Vec<str> = list_data_ids("exposure/color_palette")
+    let i: u64 = 0u64
+    while i < p_ids.len() {
+        if read_data_bytes(p_ids[i]) is .Some(raw) {
+            if parse_palette_json(p_ids[i], raw.view_of()) is .Some(pal) {
+                let found: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < fresh.palettes.len() {
+                    if fresh.palettes[j].id == pal.id { found = .Some(j); break }
+                    j += 1u64
+                }
+                if found is .Some(idx) {
+                    fresh.palettes[idx] = move pal
+                } else if fresh.palettes.len() < 32u64 {
+                    fresh.palettes.push(move pal)
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Overlay datapack lenses.
+    let l_ids: Vec<str> = list_data_ids("exposure/lens")
+    i = 0u64
+    while i < l_ids.len() {
+        if read_data_bytes(l_ids[i]) is .Some(raw) {
+            if parse_lens_json(l_ids[i], raw.view_of()) is .Some(ld) {
+                let found: Option<u64> = .None
+                let j: u64 = 0u64
+                while j < fresh.lenses.len() {
+                    if fresh.lenses[j].item_hash == ld.item_hash { found = .Some(j); break }
+                    j += 1u64
+                }
+                if found is .Some(idx) {
+                    fresh.lenses[idx] = move ld
+                } else if fresh.lenses.len() < 64u64 {
+                    fresh.lenses.push(move ld)
+                }
+            }
+        }
+        i += 1u64
+    }
+    reg = fresh
+}
+
+priv fn list_data_ids(prefix: str) -> Vec<str> needs { marrow.Data } {
+    let out: Vec<str> = Vec.new<str>()
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, prefix, ".json", mut probe)
+    if need <= 0i64 || need > 65_536i64 { return out }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    if marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, prefix, ".json", mut buf.view_of_mut()) != need { return out }
+    let txt: str = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => return out }
+    let ls: Vec<str> = txt.lines()
+    let i: u64 = 0u64
+    while i < ls.len() {
+        let s: str = ls[i].trim()
+        if !s.is_empty() {
+            // Line may be `id\tstack_count` or plain `id`.
+            let tab: Option<u64> = try { .Some(s.find("\t")?) } catch { std.NotFound { .. } => .None }
+            let id: str = match tab { .Some(t) => s[0u64..t].clone(), .None => s }
+            out.push(id)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_data_bytes(id: str) -> Option<Vec<u8>> needs { marrow.Data } {
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, 0u32, mut probe)
+    if need <= 0i64 || need > 65_536i64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    if marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, 0u32, mut buf.view_of_mut()) != need { return .None }
+    .Some(move buf)
+}
+
+/// World load hook (`.WorldLoad`). Always clears session-only UI state (no ghost screens).
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_world_load(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_world_load(mut st: LiveState) needs { marrow.Core, marrow.Save, marrow.WorldWrite } {
+    ui_reset_session(mut st.ui)
+    st.sessions.clear()
+    st.active_cams.clear()
+    st.expected_uploads.clear()
+    st.srv_inflight.clear()
+    st.cli_inflight.clear()
+    st.lightrooms.clear()
+    st.flashes.clear()
+    st.frames.clear()
+    st.stands.clear()
+    st.client_frames.clear()
+    st.client_stands.clear()
+    st.client_has_entity_sync = false
+    st.history.clear()
+    st.exposure_ids.clear()
+    st.exposures = Map.new<str, ExposureData>()
+    st.meta_shadow = Map.new<u32, Vec<u8>>()
+    st.ui.pending_clear_cache = true
+    st.dirty = false
+
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Save.load_blob(SAVE_KEY_WORLD, mut probe)
+    if need <= 0i64 || need.to_u64() > MAX_WORLD_SAVE_BYTES { return }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    if marrow.Save.load_blob(SAVE_KEY_WORLD, mut buf.view_of_mut()) != need { return }
+    let .Some(snap) = decode_world_save(buf.view_of()) else {
+        marrow.Core.log(.Warn, "[exposure] ignored corrupt SAVE_KEY_WORLD blob (fail-closed)")
+        return
+    }
+
+    // Re-intern persisted MCP1 patches and build `old_id -> new_id` remap table.
+    let remap: Map<u32, u32> = Map.new<u32, u32>()
+    let i: u64 = 0u64
+    while i < snap.meta_entries.len() {
+        let oid: u32 = snap.meta_entries[i].old_id
+        let raw: Vec<u8> = snap.meta_entries[i].mcp1.slice(0u64, snap.meta_entries[i].mcp1.len())
+        if !raw.is_empty() {
+            let nid: u32 = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+            if nid != META_INVALID {
+                remap.insert(oid, nid)
+                st.meta_shadow.insert(nid, move raw)
+            }
+        }
+        i += 1u64
+    }
+
+    st.next_uid = snap.next_uid
+    st.lightrooms = snap.lightrooms
+    i = 0u64
+    while i < st.lightrooms.len() {
+        let s: u64 = 0u64
+        while s < LR_SLOTS {
+            let om: u32 = st.lightrooms[i].slots[s].meta_id
+            if om != 0u32 {
+                st.lightrooms[i].slots[s].meta_id = remap.lookup(om) ?? 0u32
+            }
+            s += 1u64
+        }
+        i += 1u64
+    }
+    st.flashes = snap.flashes
+    st.frames = snap.frames
+    st.stands = snap.stands
+    i = 0u64
+    while i < st.stands.len() {
+        let om: u32 = st.stands[i].camera.meta_id
+        if om != 0u32 {
+            st.stands[i].camera.meta_id = remap.lookup(om) ?? 0u32
+        }
+        i += 1u64
+    }
+    st.history = snap.history
+    st.exposure_ids = snap.exposure_ids
+    st.entities_need_anchor = !st.frames.is_empty() || !st.stands.is_empty()
+    st.ports_need_register = !st.lightrooms.is_empty()
+}
+
+/// World save hook (`.WorldSave`).
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].dirty {
+        persist_world_state(mut sl[0u64])
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Player join hook (`.PlayerJoin`). Syncs placed frames/stands for 3D rendering.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id != 0u32 {
+        sync_world_entities(sl[0u64], ev.player_id)
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Player leave hook (`.PlayerLeave`). Refunds carried cursor stack and releases active camera.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id != 0u32 {
+        close_server_session(mut sl[0u64], ev.player_id)
+        deactivate_camera(mut sl[0u64], ev.player_id, false)
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Server tick hook (`.ServerTick`). Ticks Lightrooms, 8-tick flash blocks, self-timers,
+/// shutter closes, camera-stand redstone triggers, and expected-upload expiry.
+pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_server_tick(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_server_tick(mut st: LiveState) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let tick: u64 = marrow.Core.tick()
+
+    if st.ports_need_register {
+        st.ports_need_register = false
+        let i: u64 = 0u64
+        while i < st.lightrooms.len() {
+            let lr: LightroomState = st.lightrooms[i]
+            register_lightroom_port(lr)
+            let sc: u32 = if lr.slots[LR_RESULT].item_hash == st.ids.stacked_photographs {
+                read_stacked_data(lr.slots[LR_RESULT].meta_id).items.len().to_u32()
+            } else { 0u32 }
+            marrow.WorldWrite.comparator_set(lr.dim, lr.x, lr.y, lr.z, lightroom_comparator(st.ids, lr.slots[LR_RESULT], sc, st.cfg.stacked_photographs_size))
+            i += 1u64
+        }
+    }
+
+    if st.entities_need_anchor {
+        st.entities_need_anchor = false
+        let i: u64 = 0u64
+        while i < st.frames.len() {
+            if st.frames[i].entity_id == ai.ENTITY_NULL {
+                st.frames[i].entity_id = spawn_frame_anchor(st, st.frames[i])
+            }
+            i += 1u64
+        }
+        i = 0u64
+        while i < st.stands.len() {
+            if st.stands[i].entity_id == ai.ENTITY_NULL {
+                st.stands[i].entity_id = spawn_stand_anchor(st, st.stands[i])
+            }
+            i += 1u64
+        }
+        sync_world_entities(st, 0u32)
+    }
+
+    // 1. Expire temporary `exposure:flash` blocks after 8 ticks.
+    let fi: u64 = 0u64
+    while fi < st.flashes.len() {
+        if tick >= st.flashes[fi].expire_tick {
+            let fl: FlashEntry = try { st.flashes.swap_remove(fi)? } catch { std.NotFound { .. } => break }
+            let restore: u32 = if fl.waterlogged {
+                marrow.WorldRead.block_state_id("minecraft:water[level=0]") ?? 0u32
+            } else { 0u32 }
+            marrow.WorldWrite.set_block(fl.dim, fl.x, fl.y, fl.z, restore)
+            st.dirty = true
+        } else {
+            fi += 1u64
+        }
+    }
+
+    // 2. Tick active Lightrooms.
+    let li: u64 = 0u64
+    while li < st.lightrooms.len() {
+        if st.lightrooms[li].printing {
+            let lr: LightroomState = st.lightrooms[li]
+            let fs: StoredStack = lr.slots[LR_FILM]
+            let valid: bool = if is_developed_film(st.ids, fs.item_hash) {
+                let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+                let sel: u64 = lr.selected_frame.to_u64()
+                if sel < fd.frames.len() {
+                    let cl: u64 = if lr.slots[LR_PAPER].item_hash == st.ids.chromatic_sheet {
+                        read_chromatic_data(lr.slots[LR_PAPER].meta_id).layers.len()
+                    } else { 0u64 }
+                    let rsc: u32 = if lr.slots[LR_RESULT].item_hash == st.ids.stacked_photographs {
+                        read_stacked_data(lr.slots[LR_RESULT].meta_id).items.len().to_u32()
+                    } else { 0u32 }
+                    lightroom_can_print(st.ids, st.cfg, lr, true, fd.frames[sel].exp_type, cl, rsc, lightroom_light_level(lr))
+                } else { false }
+            } else { false }
+            if !valid || lr.print_time == 0u32 {
+                lr.printing = false; lr.progress = 0u32; lr.print_time = 0u32; lr.advance_frame = false
+                st.lightrooms[li] = lr
+                sync_lightroom_world(st, lr)
+                sync_lightroom_viewers(st, lr)
+            } else if lr.progress + 1u32 < lr.print_time {
+                lr.progress += 1u32
+                if (lr.progress % 55u32) == 0u32 && lr.print_time - lr.progress > 12u32 {
+                    play_exp_sound(SND_LIGHTROOM_PRINT, lr.dim, marrow.Vec3d { x: lr.x.to_f64() + 0.5f64, y: lr.y.to_f64() + 0.5f64, z: lr.z.to_f64() + 0.5f64 }, 1.0f32, 1.0f32)
+                }
+                st.lightrooms[li] = lr
+                if (lr.progress % 4u32) == 0u32 {
+                    sync_lightroom_viewers(st, lr)
+                }
+            } else {
+                finish_lightroom_print(mut st, li, false)
+            }
+        }
+        li += 1u64
+    }
+
+    // 3. Tick active viewfinders (auto-close if camera switched away, self-timer, shutter close).
+    let to_deact: Vec<u32> = Vec.new<u32>()
+    let to_fire: Vec<(u32, u16)> = Vec.new< (u32, u16) >()
+    let ai_: u64 = 0u64
+    while ai_ < st.active_cams.len() {
+        let ac: ActiveCameraRef = st.active_cams[ai_]
+        if !ac.on_stand {
+            let cur_sel: u16 = if ac.slot == SLOT_OFFHAND { SLOT_OFFHAND } else { hand_slot(ac.player_id, 0u8) }
+            let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(ac.player_id, cur_sel))
+            if cur_sel != ac.slot || held.item_hash != st.ids.camera {
+                to_deact.push(ac.player_id)
+                ai_ += 1u64
+                continue
+            }
+            if ac.shutter_close_tick != 0u64 && tick >= ac.shutter_close_tick {
+                st.active_cams[ai_].shutter_close_tick = 0u64
+                let dim: i32 = marrow.WorldRead.player_dim(ac.player_id)
+                let pos: marrow.Vec3d = marrow.WorldRead.player_pos(ac.player_id)
+                play_exp_sound(SND_SHUTTER_CLOSE, dim, pos, 1.0f32, 1.0f32)
+            }
+            if ac.timer_end_tick != 0u64 {
+                if tick >= ac.timer_end_tick {
+                    st.active_cams[ai_].timer_end_tick = 0u64
+                    to_fire.push((ac.player_id, ac.slot))
+                } else {
+                    let rem: u64 = ac.timer_end_tick - tick
+                    let interval: u64 = if rem <= 20u64 { 5u64 } else { 10u64 }
+                    if tick >= ac.timer_last_beep + interval {
+                        st.active_cams[ai_].timer_last_beep = tick
+                        let dim: i32 = marrow.WorldRead.player_dim(ac.player_id)
+                        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(ac.player_id)
+                        play_exp_sound(SND_CAMERA_TIMER_TICK, dim, pos, 0.9f32, if rem <= 20u64 { 1.25f32 } else { 1.0f32 })
+                        if st.cfg.timer_attracts_mob_attention {
+                            attract_nearby_mobs(dim, pos, st.cfg.timer_attention_radius.to_f64())
+                        }
+                        let cd: CameraData = read_camera_data_ro(held.meta_id)
+                        send_viewfinder_sync(st, ac.player_id, true, false, 0u64, cd, rem.to_u32())
+                    }
+                }
+            }
+        }
+        ai_ += 1u64
+    }
+    let k: u64 = 0u64
+    while k < to_deact.len() { deactivate_camera(mut st, to_deact[k], true); k += 1u64 }
+    k = 0u64
+    while k < to_fire.len() {
+        let (pid, slt): (u32, u16) = to_fire[k]
+        execute_camera_release(mut st, pid, slt, tick)
+        k += 1u64
+    }
+
+    // 4. Tick camera stands (cooldown + rising-edge redstone trigger).
+    let si: u64 = 0u64
+    while si < st.stands.len() {
+        if st.stands[si].cooldown > 0u32 { st.stands[si].cooldown -= 1u32 }
+        let s: CameraStandRecord = st.stands[si]
+        let bx: i32 = std.f64.floor(s.x).to_i32()
+        let by: i32 = std.f64.floor(s.y).to_i32()
+        let bz: i32 = std.f64.floor(s.z).to_i32()
+        let powered: bool = marrow.WorldRead.redstone_get(s.dim, bx, by, bz) > 0u8
+            || marrow.WorldRead.redstone_get(s.dim, bx, by - 1i32, bz) > 0u8
+        if powered && !s.last_powered && !stack_is_empty(s.camera) && !s.malfunctioned && s.cooldown == 0u32 {
+            play_exp_sound(SND_SHUTTER_OPEN, s.dim, marrow.Vec3d { x: s.x, y: s.y + 1.4f64, z: s.z }, 1.0f32, 1.0f32)
+            st.stands[si].cooldown = 10u32
+        }
+        st.stands[si].last_powered = powered
+        si += 1u64
+    }
+
+    // 5. Periodic cleanup (every 20 ticks): expected uploads, inflight transfers, and `spooky_silly_skeletons` check.
+    if (tick % 20u64) == 0u64 {
+        if st.cfg.cleanup_timed_out_uploads {
+            let ui_: u64 = 0u64
+            while ui_ < st.expected_uploads.len() {
+                if tick >= st.expected_uploads[ui_].expire_tick {
+                    let _old: Option<ExpectedUpload> = try { .Some(st.expected_uploads.swap_remove(ui_)?) } catch { std.NotFound { .. } => .None }
+                } else { ui_ += 1u64 }
+            }
+        }
+        prune_inflight_transfers(mut st.srv_inflight, tick)
+        // Check `PhotographFrameEntity` wall support (drop cleanly if supporting block was broken).
+        let pfi: u64 = 0u64
+        let fr_changed: bool = false
+        while pfi < st.frames.len() {
+            let f: PhotoFrameRecord = photo_frame_clone(st.frames[pfi])
+            if !photo_frame_survives(st, f.dim, f.x, f.y, f.z, f.facing, f.size, f.uid) {
+                let _rm: Option<PhotoFrameRecord> = try { .Some(st.frames.swap_remove(pfi)?) } catch { std.NotFound { .. } => .None }
+                if f.entity_id != ai.ENTITY_NULL { let _: bool = marrow.WorldWrite.entity_despawn(f.entity_id) }
+                let dp: marrow.Vec3d = marrow.Vec3d { x: f.x.to_f64() + 0.5f64, y: f.y.to_f64() + 0.5f64, z: f.z.to_f64() + 0.5f64 }
+                play_exp_sound(SND_FRAME_BREAK, f.dim, dp, 1.0f32, 1.0f32)
+                let fh: u64 = if f.is_glass { st.ids.glass_photo_frame } else { st.ids.photo_frame }
+                drop_stack_at(mut st, f.dim, dp, StoredStack { item_hash: fh, count: 1u32, meta_id: 0u32 })
+                if f.has_photo {
+                    let pmid: u32 = write_photo_meta(0u32, f.photo, f.photo_name)
+                    let ph: u64 = if f.photo_aged { st.ids.aged_photograph } else { st.ids.photograph }
+                    drop_stack_at(mut st, f.dim, dp, StoredStack { item_hash: ph, count: 1u32, meta_id: pmid })
+                }
+                fr_changed = true
+                st.dirty = true
+            } else {
+                pfi += 1u64
+            }
+        }
+        if fr_changed { sync_world_entities(st, 0u32) }
+    }
+}
+
+priv fn attract_nearby_mobs(dim: i32, pos: marrow.Vec3d, radius: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mn: marrow.Vec3d = marrow.Vec3d { x: pos.x - radius, y: pos.y - radius, z: pos.z - radius }
+    let mx: marrow.Vec3d = marrow.Vec3d { x: pos.x + radius, y: pos.y + radius, z: pos.z + radius }
+    let ents: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let n: u32 = marrow.WorldRead.entity_query_box(dim, mn, mx, mut ents)
+    let look_at: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + 1.5f64, z: pos.z }
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 64u64 {
+        if marrow.WorldRead.entity_get(ents[i]) is .Some(info) {
+            if !entity_ignores_camera_default(info.type_hash) {
+                let _: bool = marrow.WorldWrite.entity_look_at(ents[i], look_at)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Client tick hook (`.ClientTick`). Ticks shutter anim, saves dirty config, and processes local `Files.read` PNG loads.
+pub fn on_client_tick() needs { marrow.Core, marrow.Save, marrow.Net, marrow.Files, marrow.Ui } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_client_tick(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_client_tick(mut st: LiveState) needs { marrow.Core, marrow.Save, marrow.Net, marrow.Files, marrow.Ui } {
+    if st.ui.vf.shutter_anim_ticks > 0u32 { st.ui.vf.shutter_anim_ticks -= 1u32 }
+    if st.ui.vf.timer_rem_ticks > 0u32 { st.ui.vf.timer_rem_ticks -= 1u32 }
+    if st.ui.pending_save_cfg {
+        st.ui.pending_save_cfg = false
+        config_save(st.cfg)
+    }
+    flush_ui_outbox(mut st.ui)
+    // Process at most 1 queued local PNG load per tick (bounded, zero URLs, strictly under `config/exposure/`).
+    if !st.pending_png_loads.is_empty() {
+        let req: PendingPngLoad = try { st.pending_png_loads.swap_remove(0u64)? } catch { std.NotFound { .. } => return }
+        if !is_safe_relative_png_path(req.rel_path) {
+            let fp: Vec<u8> = pkt_c2s_project_failed(req.exposure_id, "PATH_INVALID")
+            let _: bool = marrow.Net.send_server(net_chan_main(), fp.view_of())
+            return
+        }
+        let probe: [u8; 0] = []
+        let need: i64 = marrow.Files.read(req.rel_path, mut probe)
+        if need <= 0i64 {
+            let fp: Vec<u8> = pkt_c2s_project_failed(req.exposure_id, "FILE_NOT_FOUND")
+            let _: bool = marrow.Net.send_server(net_chan_main(), fp.view_of())
+            return
+        }
+        if need.to_u64() > MAX_PROJECT_PNG_BYTES {
+            let fp: Vec<u8> = pkt_c2s_project_failed(req.exposure_id, "FILE_TOO_LARGE")
+            let _: bool = marrow.Net.send_server(net_chan_main(), fp.view_of())
+            return
+        }
+        let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        let got: i64 = marrow.Files.read(req.rel_path, mut buf.view_of_mut())
+        if got != need {
+            let fp: Vec<u8> = pkt_c2s_project_failed(req.exposure_id, "CANNOT_READ")
+            let _: bool = marrow.Net.send_server(net_chan_main(), fp.view_of())
+            return
+        }
+        let pi: u64 = find_palette_index(st.reg, req.palette_id)
+        let tag: ExposureTag = ExposureTag.empty()
+        tag.exp_type = req.exp_type
+        tag.projected = req.is_projection
+        tag.loaded = !req.is_projection
+        let .Some(ed) = decode_and_project_png(buf.view_of(), req.frame_size, req.exp_type, st.reg.palettes[pi].id, st.reg.palettes[pi].colors.view_of(), req.dither_mode, tag) else {
+            let fp: Vec<u8> = pkt_c2s_project_failed(req.exposure_id, "INVALID_PNG")
+            let _: bool = marrow.Net.send_server(net_chan_main(), fp.view_of())
+            return
+        }
+        let .Some(blob) = encode_exposure_data(ed) else {
+            let fp: Vec<u8> = pkt_c2s_project_failed(req.exposure_id, "ENCODE_FAIL")
+            let _: bool = marrow.Net.send_server(net_chan_main(), fp.view_of())
+            return
+        }
+        let .Some(chunks) = encode_exposure_chunks(req.exposure_id, blob.view_of()) else { return }
+        let ch: u64 = net_chan_data()
+        let i: u64 = 0u64
+        while i < chunks.len() {
+            let _: bool = marrow.Net.send_server(ch, chunks[i].view_of())
+            i += 1u64
+        }
+    }
+}
+
+priv fn flush_ui_outbox(mut ui: ClientUiState) needs { marrow.Net } {
+    if ui.outbox.is_empty() { return }
+    let ch: u64 = net_chan_main()
+    let i: u64 = 0u64
+    while i < ui.outbox.len() {
+        let _: bool = marrow.Net.send_server(ch, ui.outbox[i].view_of())
+        i += 1u64
+    }
+    ui.outbox.clear()
+}
+
+/// Frame-begin hook (`.FrameBegin`). Applies viewfinder FOV, hand hide, and block-outline hide.
+pub fn on_frame_begin() needs { marrow.Core, marrow.Gpu } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].ui.vf.active {
+        let cs: marrow.CameraState = marrow.Gpu.camera_state()
+        let fl: f32 = focal_length_at_zoom(sl[0u64].ui.vf.focal_range, sl[0u64].ui.vf.cam.zoom)
+        let tfov: f32 = focal_length_to_fov(fl)
+        let scale: f32 = fov_scale_for_target(cs.option_fov_deg, tfov)
+        marrow.Gpu.set_fov(scale)
+        let _: bool = marrow.Gpu.set_hand_hidden(true)
+        let _: bool = marrow.Gpu.set_block_outline_hidden(true)
+        sl[0u64].render.vf_overrides_applied = true
+    } else if sl[0u64].render.vf_overrides_applied {
+        marrow.Gpu.set_fov(1.0f32)
+        let _: bool = marrow.Gpu.set_hand_hidden(false)
+        let _: bool = marrow.Gpu.set_block_outline_hidden(false)
+        sl[0u64].render.vf_overrides_applied = false
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// World-post hook (`.WorldPost`). Submits the fullscreen SPIR-V filter shader when active.
+pub fn on_world_post() needs { marrow.Core, marrow.Gpu } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let active_p: Option<FilterParams> = if !sl[0u64].ui.shader_override.is_empty() {
+        find_filter_params_by_shader(sl[0u64].reg, sl[0u64].ui.shader_override)
+    } else if sl[0u64].ui.vf.active {
+        let fh: u64 = sl[0u64].ui.vf.cam.attachments[ATT_FILTER].item_hash
+        match find_filter_by_item(sl[0u64].reg, fh) {
+            .Some(fi) => .Some(sl[0u64].reg.filters[fi].params),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if active_p is .Some(p) {
+        submit_filter_post_pass(p, 0.0f32)
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// 3D world render hook (`.WorldRenderInstanced`). Renders photograph frames and camera stands.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Assets, marrow.Gpu, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].ui.pending_clear_cache {
+        sl[0u64].ui.pending_clear_cache = false
+        render_clear_photo_cache(mut sl[0u64].render)
+    }
+    while !sl[0u64].ui.pending_invalidate_ids.is_empty() {
+        let popped: Option<str> = try { .Some(sl[0u64].ui.pending_invalidate_ids.pop()?) } catch { std.NotFound { .. } => .None }
+        if popped is .Some(eid) {
+            render_invalidate_exposure(mut sl[0u64].render, eid)
+        }
+    }
+    hk_world_render(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_world_render(mut st: LiveState) needs { marrow.Assets, marrow.Gpu, marrow.WorldRead, marrow.Net } {
+    let cfg: ExposureConfig = st.cfg
+    let uhi: u64 = st.ui.local_uuid_hi
+    let ulo: u64 = st.ui.local_uuid_lo
+    let reqs: Vec<str> = if st.client_has_entity_sync {
+        render_world_entities(
+            mut st.render, cfg, st.reg,
+            st.client_frames.view_of(), st.client_stands.view_of(),
+            st.exposures, uhi, ulo,
+        )
+    } else {
+        render_world_entities(
+            mut st.render, cfg, st.reg,
+            st.frames.view_of(), st.stands.view_of(),
+            st.exposures, uhi, ulo,
+        )
+    }
+    let i: u64 = 0u64
+    while i < reqs.len() {
+        let p: Vec<u8> = pkt_op_str(C2S_EXPOSURE_REQUEST, reqs[i], MAX_EXPOSURE_ID_BYTES)
+        let _: bool = marrow.Net.send_server(net_chan_main(), p.view_of())
+        i += 1u64
+    }
+}
+
+/// 2D HUD & screen hook (`.Hud2d`).
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Data, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_hud_2d(mut sl[0u64])
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_hud_2d(mut st: LiveState) needs { marrow.Ui, marrow.Input, marrow.Data, marrow.Net } {
+    let cfg: ExposureConfig = st.cfg
+    let ids: IdTable = st.ids
+    render_hud_and_screens(mut st.ui, mut cfg, ids, st.reg)
+    st.cfg = cfg
+    flush_ui_outbox(mut st.ui)
+}
+
+/// Client input hook (`.Input`). Handles viewfinder scroll zoom, RMB shoot, Shift/MMB controls, and Esc exit.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_input(mut sl[0u64])
+    flush_ui_outbox(mut sl[0u64].ui)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_input(mut st: LiveState) needs { marrow.Core, marrow.Input, marrow.Ui } {
+    if !st.ui.vf.active || st.ui.screen != SCREEN_NONE || marrow.Ui.gui_screen_open() {
+        return
+    }
+    if marrow.Input.keybind_just_pressed(st.ids.kb_camera_controls) {
+        st.ui.pending_open_screen = SCREEN_CAMERA_CONTROLS
+        marrow.Core.cancel_event()
+        return
+    }
+    let .Some(ev) = marrow.Input.raw_event() else { return }
+    if ev.kind == marrow.RAW_INPUT_SCROLL {
+        let dy: f32 = std.f32.from_bits(ev.native_code.to_u32())
+        if std.f32.is_finite(dy) && dy != 0.0f32 {
+            let step: f32 = if dy > 0.0f32 { 0.1f32 } else { -0.1f32 }
+            let nz0: f32 = st.ui.vf.cam.zoom + step
+            let nz: f32 = if nz0 < 0.0f32 { 0.0f32 } else if nz0 > 1.0f32 { 1.0f32 } else { nz0 }
+            if nz != st.ui.vf.cam.zoom {
+                st.ui.vf.cam.zoom = nz
+                st.ui.outbox.push(pkt_c2s_camera_setting(CAM_SET_ZOOM, 0u8, nz))
+            }
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+    if ev.kind == marrow.RAW_INPUT_KEY && ev.action == marrow.RAW_INPUT_ACTION_PRESS {
+        // GLFW_KEY_ESCAPE = 256: exit viewfinder cleanly without opening PauseScreen.
+        if ev.code == 256i32 {
+            st.ui.vf.active = false
+            st.ui.outbox.push(pkt_op(C2S_CAMERA_DEACTIVATE))
+            marrow.Core.cancel_event()
+            return
+        }
+        // GLFW_KEY_LEFT_SHIFT = 340 (fallback when `camera_controls` is unbound).
+        if ev.code == 340i32 {
+            st.ui.pending_open_screen = SCREEN_CAMERA_CONTROLS
+            marrow.Core.cancel_event()
+            return
+        }
+    }
+    if ev.kind == marrow.RAW_INPUT_MOUSE_BTN && ev.action == marrow.RAW_INPUT_ACTION_PRESS {
+        // Middle mouse button (GLFW 2): open camera controls.
+        if ev.code == 2i32 && st.cfg.viewfinder_middle_click_controls {
+            st.ui.pending_open_screen = SCREEN_CAMERA_CONTROLS
+            marrow.Core.cancel_event()
+            return
+        }
+        // Right mouse button (GLFW 1): release shutter while in viewfinder.
+        if ev.code == 1i32 {
+            st.ui.outbox.push(pkt_op(C2S_CAMERA_RELEASE))
+            marrow.Core.cancel_event()
+            return
+        }
+    }
+}
+
+/// Screen lifecycle hook (`.ScreenLifecycle`). Handles Mod Menu `SCREEN_EVENT_OPEN_CONFIG`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind != marrow.SCREEN_EVENT_OPEN_CONFIG { return }
+    if ev.target_mod_hash != std.hash.xxh64(EXP_NS, 0u64) { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if marrow.Ui.open_local_screen_ex(SCREEN_CONFIG, marrow.SCREEN_FLAG_ALLOW_OVER_MENU) {
+        sl[0u64].ui.screen = SCREEN_CONFIG
+        sl[0u64].ui.saw_host_screen = false
+        sl[0u64].ui.return_screen = SCREEN_NONE
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Block place hook (`.BlockPlace`). Creates `LightroomState` and registers its `PortBus` endpoint.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if ev.block_hash == sl[0u64].ids.lightroom {
+        if find_lightroom(sl[0u64], ev.dim, ev.x, ev.y, ev.z).is_none() {
+            let live_sid: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+            let sid: u32 = if live_sid != 0u32 { live_sid } else { ev.block_state_id }
+            let facing: u8 = read_facing_from_state(sid)
+            let lr: LightroomState = LightroomState.new(ev.dim, ev.x, ev.y, ev.z, facing)
+            lr.refracted = is_refractor_above(sl[0u64], ev.dim, ev.x, ev.y, ev.z)
+            lr.last_player_id = ev.player_id
+            sl[0u64].lightrooms.push(lr)
+            register_lightroom_port(lr)
+            if lr.refracted { sync_lightroom_world(sl[0u64], lr) }
+            sl[0u64].dirty = true
+            marrow.Save.mark_dirty()
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Block break hook (`.BlockBreak`). Drops Lightroom contents + stored XP and closes open viewers.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if find_lightroom(sl[0u64], ev.dim, ev.x, ev.y, ev.z) is .Some(idx) {
+        let lr: LightroomState = try { sl[0u64].lightrooms.swap_remove(idx)? } catch { std.NotFound { .. } => { marrow.state_release<std.Box<LiveState>>(move lease); return } }
+        let _: bool = marrow.WorldWrite.port_unregister(lr.dim, lr.x, lr.y, lr.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        let dp: marrow.Vec3d = marrow.Vec3d { x: lr.x.to_f64() + 0.5f64, y: lr.y.to_f64() + 0.5f64, z: lr.z.to_f64() + 0.5f64 }
+        let s: u64 = 0u64
+        while s < LR_SLOTS {
+            if !stack_is_empty(lr.slots[s]) {
+                drop_stack_at(mut sl[0u64], lr.dim, dp, lr.slots[s])
+            }
+            s += 1u64
+        }
+        if lr.stored_xp > 0u32 {
+            let _: bool = marrow.WorldWrite.spawn_xp_orb(lr.dim, dp, lr.stored_xp.to_i32())
+        }
+        // Close & refund any player viewing this Lightroom.
+        let viewers: Vec<u32> = Vec.new<u32>()
+        let i: u64 = 0u64
+        while i < sl[0u64].sessions.len() {
+            let ss: ServerSession = sl[0u64].sessions[i]
+            if ss.screen == SCREEN_LIGHTROOM && ss.dim == lr.dim && ss.x == lr.x && ss.y == lr.y && ss.z == lr.z {
+                viewers.push(ss.player_id)
+            }
+            i += 1u64
+        }
+        i = 0u64
+        while i < viewers.len() {
+            close_server_session(mut sl[0u64], viewers[i])
+            let cp: Vec<u8> = pkt_op(S2C_CLOSE_SCREEN)
+            send_s2c(viewers[i], cp.view_of())
+            i += 1u64
+        }
+        sl[0u64].dirty = true
+        marrow.Save.mark_dirty()
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Block interact hook (`.BlockInteract`). Opens `LightroomScreen` and awards `interact_with_lightroom`.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 || ev.hand != 0u8 { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if ev.block_hash == sl[0u64].ids.lightroom {
+        let idx: u64 = match find_lightroom(sl[0u64], ev.dim, ev.x, ev.y, ev.z) {
+            .Some(i) => i,
+            .None => {
+                // Created via `/setblock` without `on_block_place`: adopt cleanly!
+                let facing: u8 = read_facing_from_state(ev.block_state_id)
+                let lr: LightroomState = LightroomState.new(ev.dim, ev.x, ev.y, ev.z, facing)
+                lr.refracted = is_refractor_above(sl[0u64], ev.dim, ev.x, ev.y, ev.z)
+                let ni: u64 = sl[0u64].lightrooms.len()
+                sl[0u64].lightrooms.push(lr)
+                register_lightroom_port(lr)
+                sl[0u64].dirty = true
+                ni
+            },
+        }
+        sl[0u64].lightrooms[idx].last_player_id = ev.player_id
+        sl[0u64].lightrooms[idx].refracted = is_refractor_above(sl[0u64], ev.dim, ev.x, ev.y, ev.z)
+        let lr: LightroomState = sl[0u64].lightrooms[idx]
+        close_server_session(mut sl[0u64], ev.player_id)
+        sl[0u64].sessions.push(ServerSession {
+            player_id: ev.player_id, screen: SCREEN_LIGHTROOM,
+            dim: lr.dim, x: lr.x, y: lr.y, z: lr.z,
+            item_slot: 0xFFFFu16, stand_uid: 0u64, carried: StoredStack.empty(),
+        })
+        let _: bool = marrow.WorldWrite.player_award_stat(ev.player_id, marrow.STAT_CUSTOM, content.id_hash(EXP_NS, STAT_INTERACT_LIGHTROOM), 1i32)
+        send_lightroom_sync(sl[0u64], ev.player_id, lr, StoredStack.empty(), true)
+        marrow.Core.cancel_event()
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Extended block event hook (`.BlockEvent`). Handles `BEV_NEIGHBOR_CHANGED` on `exposure:lightroom`
+/// (updates `refracted` and starts redstone-triggered printing with `advance_frame = true`).
+pub fn on_block_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(bev) = marrow.WorldWrite.block_event() else { return }
+    if bev.kind != marrow.BEV_NEIGHBOR_CHANGED { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if bev.block_hash == sl[0u64].ids.lightroom {
+        if find_lightroom(sl[0u64], bev.dim, bev.x, bev.y, bev.z) is .Some(idx) {
+            let new_ref: bool = is_refractor_above(sl[0u64], bev.dim, bev.x, bev.y, bev.z)
+            if sl[0u64].lightrooms[idx].refracted != new_ref {
+                sl[0u64].lightrooms[idx].refracted = new_ref
+                sync_lightroom_world(sl[0u64], sl[0u64].lightrooms[idx])
+                sync_lightroom_viewers(sl[0u64], sl[0u64].lightrooms[idx])
+            }
+            if !sl[0u64].lightrooms[idx].printing && marrow.WorldRead.redstone_get(bev.dim, bev.x, bev.y, bev.z) > 0u8 {
+                let _: bool = start_lightroom_print(mut sl[0u64], idx, true)
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Item action hook (`.ItemAction`). Strictly guards plain `use()` with `marrow.event_is_plain_item_use`
+/// and handles bundle-style `EV_FLAG_ITEM_STACK_ON_ME` / `EV_FLAG_ITEM_STACK_ON_OTHER`.
+pub fn on_item_action() needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if (ev.flags & (marrow.EV_FLAG_ITEM_STACK_ON_ME | marrow.EV_FLAG_ITEM_STACK_ON_OTHER)) != 0u32 {
+        hk_item_stack_click(mut sl[0u64])
+    } else if marrow.event_is_plain_item_use(ev) {
+        hk_item_plain_use(mut sl[0u64], ev)
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_item_stack_click(mut st: LiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(sc) = marrow.WorldWrite.item_stack_click_context() else { return }
+    if (sc.flags & marrow.STACK_CLICK_FLAG_ALLOW_MOD) == 0u16 { return }
+    let ids: IdTable = st.ids
+
+    // 1. Interplanar Projector: RMB with empty cursor cycles Dithered <-> Clean when named.
+    if sc.kind == marrow.STACK_CLICK_ON_ME && sc.action == marrow.CLICK_ACTION_SECONDARY
+        && sc.self_item_hash == ids.projector && sc.other_count == 0u32
+    {
+        if !read_custom_name(ids.projector, sc.self_meta_id).is_empty() {
+            let pd: ProjectorData = read_projector_data(sc.self_meta_id)
+            pd.mode = dither_mode_cycle(pd.mode)
+            let nmid: u32 = write_projector_meta(sc.self_meta_id, pd)
+            let _: bool = marrow.WorldWrite.item_stack_click_set_result(ids.projector, nmid, sc.self_count, 0u64, 0u32, 0u32)
+        }
+        return
+    }
+
+    // 2. Camera RMB hotswap with an attachment in cursor.
+    if sc.kind == marrow.STACK_CLICK_ON_ME && sc.action == marrow.CLICK_ACTION_SECONDARY
+        && sc.self_item_hash == ids.camera && sc.other_count > 0u32 && st.cfg.right_click_hotswap
+    {
+        if camera_slot_for_item(ids, st.reg, sc.other_item_hash) is .Some(aslot) {
+            let cd: CameraData = read_camera_data_hydrated(sc.self_meta_id)
+            let prev: StoredStack = cd.attachments[aslot]
+            if stack_is_empty(prev) {
+                cd.attachments[aslot] = StoredStack { item_hash: sc.other_item_hash, count: 1u32, meta_id: sc.other_meta_id }
+                let cmid: u32 = write_camera_meta(ids, st.reg, st.cfg, sc.self_meta_id, cd)
+                let rem: u32 = sc.other_count - 1u32
+                let oh: u64 = if rem == 0u32 { 0u64 } else { sc.other_item_hash }
+                let om: u32 = if rem == 0u32 { 0u32 } else { sc.other_meta_id }
+                let _: bool = marrow.WorldWrite.item_stack_click_set_result(ids.camera, cmid, 1u32, oh, om, rem)
+            } else if sc.other_count == 1u32 {
+                cd.attachments[aslot] = StoredStack { item_hash: sc.other_item_hash, count: 1u32, meta_id: sc.other_meta_id }
+                let cmid: u32 = write_camera_meta(ids, st.reg, st.cfg, sc.self_meta_id, cd)
+                let _: bool = marrow.WorldWrite.item_stack_click_set_result(ids.camera, cmid, 1u32, prev.item_hash, prev.meta_id, prev.count)
+            }
+        }
+        return
+    }
+
+    // 3. Photograph + Photograph -> StackedPhotographs (RMB).
+    if sc.kind == marrow.STACK_CLICK_ON_ME && sc.action == marrow.CLICK_ACTION_SECONDARY
+        && is_photograph(ids, sc.self_item_hash) && is_photograph(ids, sc.other_item_hash)
+        && sc.self_count == 1u32 && sc.other_count == 1u32
+    {
+        let items: Vec<StackedPhotoEntry> = Vec.with_capacity<StackedPhotoEntry>(2u64)
+        items.push(StackedPhotoEntry { aged: sc.self_item_hash == ids.aged_photograph, photo: read_photo_data(sc.self_meta_id), custom_name: read_custom_name(sc.self_item_hash, sc.self_meta_id) })
+        items.push(StackedPhotoEntry { aged: sc.other_item_hash == ids.aged_photograph, photo: read_photo_data(sc.other_meta_id), custom_name: read_custom_name(sc.other_item_hash, sc.other_meta_id) })
+        let smid: u32 = write_stacked_meta(0u32, StackedPhotosData { items: move items })
+        let _: bool = marrow.WorldWrite.item_stack_click_set_result(ids.stacked_photographs, smid, 1u32, 0u64, 0u32, 0u32)
+        return
+    }
+
+    // 4. StackedPhotographs: RMB with photo pushes; RMB with empty cursor pops top photo.
+    if sc.kind == marrow.STACK_CLICK_ON_ME && sc.action == marrow.CLICK_ACTION_SECONDARY
+        && sc.self_item_hash == ids.stacked_photographs && sc.self_count == 1u32
+    {
+        let sd: StackedPhotosData = read_stacked_data(sc.self_meta_id)
+        if sc.other_count == 0u32 && !sd.items.is_empty() {
+            let top: StackedPhotoEntry = try { sd.items.pop()? } catch { std.NotFound { .. } => return }
+            let th: u64 = if top.aged { ids.aged_photograph } else { ids.photograph }
+            let tmid: u32 = write_photo_meta(0u32, top.photo, top.custom_name)
+            if sd.items.len() == 1u64 {
+                let last: StackedPhotoEntry = stacked_entry_clone(sd.items[0u64])
+                let lh: u64 = if last.aged { ids.aged_photograph } else { ids.photograph }
+                let lmid: u32 = write_photo_meta(0u32, last.photo, last.custom_name)
+                let _: bool = marrow.WorldWrite.item_stack_click_set_result(lh, lmid, 1u32, th, tmid, 1u32)
+            } else if sd.items.is_empty() {
+                let _: bool = marrow.WorldWrite.item_stack_click_set_result(0u64, 0u32, 0u32, th, tmid, 1u32)
+            } else {
+                let smid: u32 = write_stacked_meta(0u32, sd)
+                let _: bool = marrow.WorldWrite.item_stack_click_set_result(ids.stacked_photographs, smid, 1u32, th, tmid, 1u32)
+            }
+        } else if is_photograph(ids, sc.other_item_hash) && sc.other_count == 1u32 && sd.items.len() < st.cfg.stacked_photographs_size.to_u64() {
+            sd.items.push(StackedPhotoEntry { aged: sc.other_item_hash == ids.aged_photograph, photo: read_photo_data(sc.other_meta_id), custom_name: read_custom_name(sc.other_item_hash, sc.other_meta_id) })
+            let smid: u32 = write_stacked_meta(0u32, sd)
+            let _: bool = marrow.WorldWrite.item_stack_click_set_result(ids.stacked_photographs, smid, 1u32, 0u64, 0u32, 0u32)
+        }
+    }
+}
+
+priv fn hk_item_plain_use(mut st: LiveState, ev: marrow.EventContext) needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let pid: u32 = ev.player_id
+    if pid == 0u32 { return }
+    let ids: IdTable = st.ids
+    let h: u64 = ev.item_hash
+    let sneaking: bool = (ev.flags & 1u32) != 0u32
+    let slot: u16 = hand_slot(pid, ev.hand)
+    let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, slot))
+    if held.item_hash != h { return }
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+    let tick: u64 = marrow.Core.tick()
+
+    // 1. Camera: Sneak+RMB -> Attachments; RMB -> open viewfinder (or release if already active).
+    if h == ids.camera {
+        let cd: CameraData = read_camera_data_hydrated(held.meta_id)
+        if cd.camera_id == 0u64 { cd.camera_id = alloc_uid(mut st) }
+        if sneaking {
+            deactivate_camera(mut st, pid, false)
+            close_server_session(mut st, pid)
+            st.sessions.push(ServerSession {
+                player_id: pid, screen: SCREEN_CAMERA_ATTACHMENTS,
+                dim: dim, x: 0i32, y: 0i32, z: 0i32,
+                item_slot: slot, stand_uid: 0u64, carried: StoredStack.empty(),
+            })
+            let cmid: u32 = write_camera_meta(ids, st.reg, st.cfg, held.meta_id, cd)
+            let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(StoredStack { item_hash: ids.camera, count: 1u32, meta_id: cmid }))
+            send_camera_att_sync(pid, cd, false, slot, StoredStack.empty(), true)
+        } else if find_active_cam(st, pid).is_some() {
+            trigger_camera_release_or_timer(mut st, pid, tick)
+        } else {
+            cd.active = true
+            let cmid: u32 = write_camera_meta(ids, st.reg, st.cfg, held.meta_id, cd)
+            let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(StoredStack { item_hash: ids.camera, count: 1u32, meta_id: cmid }))
+            st.active_cams.push(ActiveCameraRef {
+                player_id: pid, on_stand: false, stand_uid: 0u64, slot: slot,
+                camera_id: cd.camera_id, timer_end_tick: 0u64, timer_last_beep: 0u64, shutter_close_tick: 0u64,
+            })
+            play_exp_sound(SND_VIEWFINDER_OPEN, dim, pos, 0.8f32, 1.0f32)
+            send_viewfinder_sync(st, pid, true, false, 0u64, cd, 0u32)
+        }
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // 2. Film roll: easy rename on RMB.
+    if is_film_roll(ids, h) && st.cfg.film_roll_easy_renaming && held.count == 1u32 {
+        close_server_session(mut st, pid)
+        st.sessions.push(ServerSession {
+            player_id: pid, screen: SCREEN_ITEM_RENAME,
+            dim: dim, x: 0i32, y: 0i32, z: 0i32,
+            item_slot: slot, stand_uid: 0u64, carried: StoredStack.empty(),
+        })
+        let nm: str = read_custom_name(h, held.meta_id)
+        let p: Vec<u8> = pkt_op_str(S2C_OPEN_RENAME, nm, MAX_RENAME_BYTES)
+        send_s2c(pid, p.view_of())
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // 3. Photograph / Aged Photograph: open `PhotographScreen`.
+    if is_photograph(ids, h) {
+        let pd: PhotographData = read_photo_data(held.meta_id)
+        if pd.frame.identifier == TEX_SKELETON_SMIRK {
+            let _: bool = marrow.WorldWrite.grant_advancement(pid, "exposure:adventure/spooky_silly_skeletons", "get_skeleton_smirk_photograph")
+        }
+        let nm: str = read_custom_name(h, held.meta_id)
+        let arr: [StackedPhotoEntry; 1] = [StackedPhotoEntry { aged: h == ids.aged_photograph, photo: pd, custom_name: nm }]
+        play_exp_sound(SND_PHOTO_RUSTLE, dim, pos, 0.7f32, 1.0f32)
+        send_show_frames(pid, arr, false, false)
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // 4. Stacked Photographs: open `PhotographScreen` with all stacked photos.
+    if h == ids.stacked_photographs {
+        let sd: StackedPhotosData = read_stacked_data(held.meta_id)
+        play_exp_sound(SND_PHOTO_RUSTLE, dim, pos, 0.8f32, 1.0f32)
+        send_show_frames(pid, sd.items.view_of(), false, false)
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // 5. Chromatic Sheet: combine 3 R/G/B layers into a color `exposure:photograph`!
+    if h == ids.chromatic_sheet {
+        let cd: ChromaticSheetData = read_chromatic_data(held.meta_id)
+        if cd.layers.len() >= 3u64 {
+            if combine_chromatic_frames(mut st, pid, cd.layers[0u64], cd.layers[1u64], cd.layers[2u64]) is .Some(cf) {
+                let pd: PhotographData = PhotographData { frame: cf, exp_type: .Color, generation: 0u8 }
+                let pmid: u32 = write_photo_meta(0u32, pd, "")
+                let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(StoredStack { item_hash: ids.photograph, count: 1u32, meta_id: pmid }))
+                play_exp_sound(SND_PHOTO_RUSTLE, dim, pos, 1.0f32, 1.15f32)
+                let th: u64 = content.id_hash(EXP_NS, TRIG_FRAME_PRINTED)
+                let _: bool = marrow.WorldWrite.trigger_criterion(pid, th, ids.photograph, pmid, "any")
+                let _: bool = marrow.WorldWrite.trigger_criterion(pid, th, ids.photograph, pmid, "chromatic")
+                notify_player(mut st, pid, true, "Combined chromatic photograph!")
+            } else {
+                notify_player(mut st, pid, true, "Could not load all 3 chromatic layers.")
+            }
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+
+    // 6. Editable Album / Signed Album.
+    if h == ids.album {
+        let ad: AlbumData = read_album_data(held.meta_id)
+        close_server_session(mut st, pid)
+        st.sessions.push(ServerSession {
+            player_id: pid, screen: SCREEN_ALBUM,
+            dim: dim, x: 0i32, y: 0i32, z: 0i32,
+            item_slot: slot, stand_uid: 0u64, carried: StoredStack.empty(),
+        })
+        send_album_sync(pid, true, false, slot, "", "", ad.pages.view_of(), true)
+        marrow.Core.cancel_event()
+        return
+    }
+    if h == ids.signed_album {
+        let sa: SignedAlbumData = read_signed_album_data(held.meta_id)
+        send_album_sync(pid, false, false, 0xFFFFu16, sa.title, sa.author, sa.pages.view_of(), true)
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // 7. Place `PhotographFrame` / `GlassPhotographFrame` on clicked block face (auto-sizes 3x3 -> 2x2 -> 1x1).
+    if is_photo_frame_item(ids, h) && ev.block_hash != 0u64 && ev.face <= 5u8 {
+        let (nx, ny, nz): (i32, i32, i32) = dir_normal(ev.face)
+        let tx: i32 = ev.x + nx
+        let ty: i32 = ev.y + ny
+        let tz: i32 = ev.z + nz
+        if !marrow.WorldRead.player_may_interact(pid, ev.dim, tx, ty, tz) { return }
+        let chosen: Option<u8> = if photo_frame_survives(st, ev.dim, tx, ty, tz, ev.face, 2u8, 0u64) { .Some(2u8) }
+            else if photo_frame_survives(st, ev.dim, tx, ty, tz, ev.face, 1u8, 0u64) { .Some(1u8) }
+            else if photo_frame_survives(st, ev.dim, tx, ty, tz, ev.face, 0u8, 0u64) { .Some(0u8) }
+            else { .None }
+        if chosen is .Some(sz) {
+            let rec: PhotoFrameRecord = PhotoFrameRecord {
+                uid: alloc_uid(mut st), entity_id: ai.ENTITY_NULL,
+                dim: ev.dim, x: tx, y: ty, z: tz, facing: ev.face,
+                is_glass: h == ids.glass_photo_frame, size: sz, rotation: 0u8, glowing: false,
+                has_photo: false, photo_aged: false, photo: PhotographData.empty(), photo_name: "",
+            }
+            rec.entity_id = spawn_frame_anchor(st, rec)
+            st.frames.push(rec)
+            if !player_is_creative(pid) {
+                let next: StoredStack = if held.count <= 1u32 { StoredStack.empty() } else { StoredStack { item_hash: h, count: held.count - 1u32, meta_id: held.meta_id } }
+                let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(next))
+            }
+            play_exp_sound(SND_FRAME_PLACE, ev.dim, marrow.Vec3d { x: tx.to_f64() + 0.5f64, y: ty.to_f64() + 0.5f64, z: tz.to_f64() + 0.5f64 }, 1.0f32, 1.0f32)
+            st.dirty = true
+            marrow.Save.mark_dirty()
+            sync_world_entities(st, 0u32)
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+
+    // 8. Place `CameraStand` on clicked block face.
+    if h == ids.camera_stand && ev.block_hash != 0u64 && ev.face <= 5u8 {
+        let (nx, ny, nz): (i32, i32, i32) = dir_normal(ev.face)
+        let tx: i32 = ev.x + nx
+        let ty: i32 = ev.y + ny
+        let tz: i32 = ev.z + nz
+        if !marrow.WorldRead.player_may_interact(pid, ev.dim, tx, ty, tz) { return }
+        if marrow.WorldRead.get_block(ev.dim, tx, ty, tz) != 0u32 || marrow.WorldRead.get_block(ev.dim, tx, ty + 1i32, tz) != 0u32 {
+            return
+        }
+        let (uhi, ulo): (u64, u64) = marrow.WorldRead.player_uuid(pid) ?? (0u64, 0u64)
+        let yaw: f32 = match marrow.WorldRead.player_pose(pid) { .Some((_, yw, _)) => yw, .None => 0.0f32 }
+        let rec: CameraStandRecord = CameraStandRecord {
+            uid: alloc_uid(mut st), entity_id: ai.ENTITY_NULL,
+            dim: ev.dim, x: tx.to_f64() + 0.5f64, y: ty.to_f64(), z: tz.to_f64() + 0.5f64,
+            yaw: yaw, pitch: 0.0f32, camera: StoredStack.empty(),
+            owner_uuid_hi: uhi, owner_uuid_lo: ulo, cooldown: 0u32,
+            malfunctioned: false, last_powered: false, operator_id: 0u32, hurt_ticks: 0u16, damage: 0.0f32,
+        }
+        rec.entity_id = spawn_stand_anchor(st, rec)
+        st.stands.push(rec)
+        if !player_is_creative(pid) {
+            let next: StoredStack = if held.count <= 1u32 { StoredStack.empty() } else { StoredStack { item_hash: h, count: held.count - 1u32, meta_id: held.meta_id } }
+            let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(next))
+        }
+        play_exp_sound(SND_STAND_PLACE, ev.dim, marrow.Vec3d { x: rec.x, y: rec.y, z: rec.z }, 1.0f32, 1.0f32)
+        st.dirty = true
+        marrow.Save.mark_dirty()
+        sync_world_entities(st, 0u32)
+        marrow.Core.cancel_event()
+    }
+}
+
+priv fn trigger_camera_release_or_timer(mut st: LiveState, pid: u32, tick: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(ai_) = find_active_cam(st, pid) else { return }
+    let ac: ActiveCameraRef = st.active_cams[ai_]
+    if ac.on_stand { return }
+    let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, ac.slot))
+    if held.item_hash != st.ids.camera { return }
+    let cd: CameraData = read_camera_data_ro(held.meta_id)
+    if ac.timer_end_tick != 0u64 {
+        // Cancel running self-timer on second press.
+        st.active_cams[ai_].timer_end_tick = 0u64
+        send_viewfinder_sync(st, pid, true, false, 0u64, cd, 0u32)
+        return
+    }
+    let dt: u64 = self_timer_ticks(cd.self_timer)
+    if dt > 0u64 {
+        st.active_cams[ai_].timer_end_tick = tick + dt
+        st.active_cams[ai_].timer_last_beep = tick
+        let dim: i32 = marrow.WorldRead.player_dim(pid)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        play_exp_sound(SND_CAMERA_TIMER_TICK, dim, pos, 0.9f32, 1.0f32)
+        send_viewfinder_sync(st, pid, true, false, 0u64, cd, dt.to_u32())
+        return
+    }
+    execute_camera_release(mut st, pid, ac.slot, tick)
+}
+
+/// Entity interact hook (`.EntityInteract`). Handles `PhotographFrameEntity` and `CameraStandEntity`.
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(ei) = marrow.WorldRead.entity_interact_event() else { return }
+    if ei.hand != 0u8 || ei.player_id == 0u32 { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_entity_interact(mut sl[0u64], ei)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_entity_interact(mut st: LiveState, ei: marrow.EntityInteractEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let pid: u32 = ei.player_id
+    let ids: IdTable = st.ids
+    let sneak: bool = (ei.flags & marrow.ENTITY_INTERACT_FLAG_SNEAKING) != 0u32
+    let creative: bool = (ei.flags & marrow.ENTITY_INTERACT_FLAG_CREATIVE) != 0u32
+    let slot: u16 = hand_slot(pid, 0u8)
+    let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, slot))
+
+    // 1. Photograph frame (wood or glass).
+    if ei.target_type_hash == ids.photo_frame || ei.target_type_hash == ids.glass_photo_frame {
+        let i: u64 = 0u64
+        let tpos_opt: Option<marrow.Vec3d> = match marrow.WorldRead.entity_get(ei.target_id) { .Some(inf) => .Some(inf.pos), .None => .None }
+        while i < st.frames.len() {
+            let (fcx, fcy, fcz): (f64, f64, f64) = photo_frame_center(st.frames[i])
+            let near: bool = match tpos_opt {
+                .Some(tp) => st.frames[i].dim == ei.dim && (tp.x - fcx) * (tp.x - fcx) + (tp.y + 0.375f64 - fcy) * (tp.y + 0.375f64 - fcy) + (tp.z - fcz) * (tp.z - fcz) < 1.5f64,
+                .None => false,
+            }
+            if st.frames[i].entity_id == ei.target_id || near {
+                st.frames[i].entity_id = ei.target_id
+                let fp: marrow.Vec3d = marrow.Vec3d { x: st.frames[i].x.to_f64() + 0.5f64, y: st.frames[i].y.to_f64() + 0.5f64, z: st.frames[i].z.to_f64() + 0.5f64 }
+                if is_photograph(ids, held.item_hash) && !st.frames[i].has_photo {
+                    st.frames[i].has_photo = true
+                    st.frames[i].photo_aged = held.item_hash == ids.aged_photograph
+                    st.frames[i].photo = read_photo_data(held.meta_id)
+                    st.frames[i].photo_name = read_custom_name(held.item_hash, held.meta_id)
+                    st.frames[i].rotation = 0u8
+                    if !creative { let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, marrow.stack_handle_empty()) }
+                    play_exp_sound(SND_FRAME_ADD_ITEM, st.frames[i].dim, fp, 1.0f32, 1.0f32)
+                    st.dirty = true; marrow.Save.mark_dirty(); sync_world_entities(st, 0u32); marrow.Core.cancel_event()
+                } else if held.item_hash == ids.mc_glow_ink_sac && !st.frames[i].glowing {
+                    st.frames[i].glowing = true
+                    if !creative {
+                        let nx: StoredStack = if held.count <= 1u32 { StoredStack.empty() } else { StoredStack { item_hash: held.item_hash, count: held.count - 1u32, meta_id: held.meta_id } }
+                        let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(nx))
+                    }
+                    marrow.WorldWrite.play_sound(content.id_hash_full("minecraft:item.glow_ink_sac.use"), 0u64, st.frames[i].dim, fp, 1.0f32, 1.0f32, 0u16)
+                    st.dirty = true; marrow.Save.mark_dirty(); sync_world_entities(st, 0u32); marrow.Core.cancel_event()
+                } else if st.frames[i].has_photo {
+                    if sneak && stack_is_empty(held) {
+                        // Safe removal while `MarrowPlainEntity.hurtServer` is gated on GAP-EXP-05.
+                        let pmid: u32 = write_photo_meta(0u32, st.frames[i].photo, st.frames[i].photo_name)
+                        let ph: u64 = if st.frames[i].photo_aged { ids.aged_photograph } else { ids.photograph }
+                        st.frames[i].has_photo = false
+                        st.frames[i].photo = PhotographData.empty()
+                        st.frames[i].photo_name = ""
+                        give_or_drop(mut st, pid, StoredStack { item_hash: ph, count: 1u32, meta_id: pmid })
+                        play_exp_sound(SND_FRAME_REMOVE_ITEM, st.frames[i].dim, fp, 1.0f32, 1.0f32)
+                    } else {
+                        st.frames[i].rotation = (st.frames[i].rotation + 1u8) & 3u8
+                        play_exp_sound(SND_FRAME_ROTATE_ITEM, st.frames[i].dim, fp, 1.0f32, 1.0f32)
+                    }
+                    st.dirty = true; marrow.Save.mark_dirty(); sync_world_entities(st, 0u32); marrow.Core.cancel_event()
+                }
+                return
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    // 2. Camera stand.
+    if ei.target_type_hash == ids.camera_stand {
+        let i: u64 = 0u64
+        let spos_opt: Option<marrow.Vec3d> = match marrow.WorldRead.entity_get(ei.target_id) { .Some(inf) => .Some(inf.pos), .None => .None }
+        while i < st.stands.len() {
+            let near: bool = match spos_opt {
+                .Some(tp) => st.stands[i].dim == ei.dim && (tp.x - st.stands[i].x) * (tp.x - st.stands[i].x) + (tp.y - st.stands[i].y) * (tp.y - st.stands[i].y) + (tp.z - st.stands[i].z) * (tp.z - st.stands[i].z) < 1.5f64,
+                .None => false,
+            }
+            if st.stands[i].entity_id == ei.target_id || near {
+                st.stands[i].entity_id = ei.target_id
+                let sp: marrow.Vec3d = marrow.Vec3d { x: st.stands[i].x, y: st.stands[i].y + 1.2f64, z: st.stands[i].z }
+                if st.stands[i].malfunctioned {
+                    st.stands[i].malfunctioned = false
+                    notify_player(mut st, pid, true, "Camera stand malfunction fixed.")
+                    st.dirty = true; sync_world_entities(st, 0u32); marrow.Core.cancel_event()
+                    return
+                }
+                if stack_is_empty(st.stands[i].camera) && held.item_hash == ids.camera {
+                    shadow_meta(mut st, held.meta_id)
+                    st.stands[i].camera = held
+                    let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, marrow.stack_handle_empty())
+                    play_exp_sound(SND_STAND_SET_CAMERA, st.stands[i].dim, sp, 1.0f32, 1.0f32)
+                    st.dirty = true; marrow.Save.mark_dirty(); sync_world_entities(st, 0u32); marrow.Core.cancel_event()
+                    return
+                }
+                if !stack_is_empty(st.stands[i].camera) {
+                    if sneak && stack_is_empty(held) {
+                        let cam_s: StoredStack = st.stands[i].camera
+                        st.stands[i].camera = StoredStack.empty()
+                        give_or_drop(mut st, pid, cam_s)
+                        play_exp_sound(SND_STAND_REMOVE_CAMERA, st.stands[i].dim, sp, 1.0f32, 1.0f32)
+                        st.dirty = true; marrow.Save.mark_dirty(); sync_world_entities(st, 0u32); marrow.Core.cancel_event()
+                    } else if sneak {
+                        let cd: CameraData = read_camera_data_hydrated(st.stands[i].camera.meta_id)
+                        close_server_session(mut st, pid)
+                        st.sessions.push(ServerSession {
+                            player_id: pid, screen: SCREEN_CAMERA_ATTACHMENTS,
+                            dim: st.stands[i].dim, x: std.f64.floor(st.stands[i].x).to_i32(), y: std.f64.floor(st.stands[i].y).to_i32(), z: std.f64.floor(st.stands[i].z).to_i32(),
+                            item_slot: 0xFFFFu16, stand_uid: st.stands[i].uid, carried: StoredStack.empty(),
+                        })
+                        send_camera_att_sync(pid, cd, true, 0xFFFFu16, StoredStack.empty(), true)
+                        marrow.Core.cancel_event()
+                    } else {
+                        // Detached stand viewfinder requires `GAP-EXP-03` (`Gpu.set_camera` wiring in mc264).
+                        let cd: CameraData = read_camera_data_hydrated(st.stands[i].camera.meta_id)
+                        close_server_session(mut st, pid)
+                        st.sessions.push(ServerSession {
+                            player_id: pid, screen: SCREEN_CAMERA_ATTACHMENTS,
+                            dim: st.stands[i].dim, x: std.f64.floor(st.stands[i].x).to_i32(), y: std.f64.floor(st.stands[i].y).to_i32(), z: std.f64.floor(st.stands[i].z).to_i32(),
+                            item_slot: 0xFFFFu16, stand_uid: st.stands[i].uid, carried: StoredStack.empty(),
+                        })
+                        send_camera_att_sync(pid, cd, true, 0xFFFFu16, StoredStack.empty(), true)
+                        notify_player(mut st, pid, true, "Stand viewfinder camera blocked on GAP-EXP-03; opened attachments.")
+                        marrow.Core.cancel_event()
+                    }
+                }
+                return
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Item tooltip hook (`.ItemTooltip`).
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    handle_item_tooltip(sl[0u64].ids, sl[0u64].reg, sl[0u64].cfg)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Stateful custom crafting hook (`.CraftEval`) for all 6 `exposure:*` `marrow:custom_crafting` recipes.
+pub fn on_craft_eval() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(ci) = marrow.WorldWrite.craft_input() else { return }
+    let n: u64 = (ci.width.to_u32() * ci.height.to_u32()).to_u64()
+    if n == 0u64 || n > 9u64 || ci.slots.len() < n { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ids: IdTable = sl[0u64].ids
+    let cells: [CraftCell; 9] = [CraftCell.empty(); 9]
+    let ptype: ExposureType = .BlackAndWhite
+    let pgen: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let s: StoredStack = stored_from_handle(ci.slots[i])
+        if !stack_is_empty(s) {
+            let pk: PotionKind = if s.item_hash == ids.mc_potion { read_potion_kind(s.meta_id) } else { .Other }
+            let (dmg, md): (i32, i32) = if s.item_hash == ids.mc_brush { read_item_damage(s.meta_id, 64i32) } else { (0i32, 64i32) }
+            if s.item_hash == ids.photograph {
+                let pd: PhotographData = read_photo_data(s.meta_id)
+                ptype = pd.exp_type
+                pgen = pd.generation
+            }
+            cells[i] = craft_cell_from_stack(ids, s, pk, dmg, md)
+        }
+        i += 1u64
+    }
+    if match_exposure_recipe(ci.recipe_hash, ids, cells[0u64..n], ptype, pgen) is .Some(m) {
+        let src: StoredStack = cells[m.source_slot].stack
+        let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        let out_meta: u32 = match m.kind {
+            .DevelopBw => src.meta_id,
+            .DevelopColor => src.meta_id,
+            .CopyPhoto => {
+                let pd: PhotographData = read_photo_data(src.meta_id)
+                pd.generation = pd.generation + 1u8
+                rems[m.source_slot] = stored_to_handle(StoredStack { item_hash: src.item_hash, count: 1u32, meta_id: src.meta_id })
+                write_photo_meta(src.meta_id, pd, "")
+            },
+            .AgePhoto => {
+                if m.brush_survives && m.brush_slot < n {
+                    let br: StoredStack = cells[m.brush_slot].stack
+                    let bmid: u32 = write_damage_meta(br.meta_id, m.brush_new_damage)
+                    rems[m.brush_slot] = stored_to_handle(StoredStack { item_hash: br.item_hash, count: 1u32, meta_id: bmid })
+                }
+                src.meta_id
+            },
+            .FixProjector => {
+                let pd: ProjectorData = read_projector_data(src.meta_id)
+                write_projector_meta(src.meta_id, ProjectorData { mode: pd.mode, error_code: "" })
+            },
+        }
+        let bi: u64 = 0u64
+        while bi < n {
+            if (m.bottle_mask & (1u16 << bi.to_u16())) != 0u16 {
+                rems[bi] = stored_to_handle(StoredStack { item_hash: ids.mc_glass_bottle, count: 1u32, meta_id: 0u32 })
+            }
+            bi += 1u64
+        }
+        let res: marrow.StackHandle = stored_to_handle(StoredStack { item_hash: m.result_item, count: 1u32, meta_id: out_meta })
+        let _: bool = marrow.WorldWrite.set_craft_output(res, rems[0u64..n])
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Dynamic `PortBus` / hopper hook (`.PortIo`) for `exposure:lightroom`.
+pub fn on_port_io() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(req) = marrow.WorldWrite.port_io_request() else { return }
+    if req.domain != marrow.PORT_DOMAIN_ITEM { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_port_io(mut sl[0u64], req)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_port_io(mut st: LiveState, req: marrow.PortIoRequest) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(idx) = find_lightroom(st, req.dim, req.x, req.y, req.z) else { return }
+    let lr: LightroomState = st.lightrooms[idx]
+    let empty_v: [marrow.PortSlotView; 0] = []
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let views: [marrow.PortSlotView; 7] = [marrow.port_slot_view_empty(); 7]
+        let s: u64 = 0u64
+        while s < LR_SLOTS {
+            let it: StoredStack = lr.slots[s]
+            let cap: i64 = if s == LR_FILM || s == LR_RESULT { 1i64 } else { 64i64 }
+            views[s] = marrow.PortSlotView { resource_hash: it.item_hash, amount: it.count.to_i64(), capacity: cap, meta_id: it.meta_id, flags: 0u32 }
+            s += 1u64
+        }
+        let _: bool = marrow.WorldWrite.port_io_reply(7i64, views)
+        return
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT && req.amount > 0i64 {
+        let want: u32 = if req.amount > 64i64 { 64u32 } else { req.amount.to_u32() }
+        let rem: u32 = want
+        let s: u64 = 0u64
+        while s < LR_RESULT && rem > 0u32 {
+            if (req.slot_start == marrow.PORT_IO_SLOT_ANY || req.slot_start.to_u64() == s)
+                && lightroom_slot_accepts(st.ids, s, req.resource_hash)
+            {
+                let cap: u32 = if s == LR_FILM { 1u32 } else { exposure_item_max_stack(st.ids, req.resource_hash) }
+                let cur: StoredStack = lr.slots[s]
+                if stack_is_empty(cur) {
+                    let take: u32 = if rem < cap { rem } else { cap }
+                    if !req.simulate {
+                        lr.slots[s] = StoredStack { item_hash: req.resource_hash, count: take, meta_id: req.meta_id }
+                        shadow_meta(mut st, req.meta_id)
+                    }
+                    rem -= take
+                } else if cur.item_hash == req.resource_hash && cur.meta_id == req.meta_id && cur.count < cap {
+                    let sp: u32 = cap - cur.count
+                    let take: u32 = if rem < sp { rem } else { sp }
+                    if !req.simulate { lr.slots[s].count += take }
+                    rem -= take
+                }
+            }
+            s += 1u64
+        }
+        let moved: u32 = want - rem
+        if moved > 0u32 && !req.simulate {
+            st.lightrooms[idx] = lr
+            st.dirty = true
+            marrow.Save.mark_dirty()
+        }
+        let _: bool = marrow.WorldWrite.port_io_reply(moved.to_i64(), empty_v)
+        return
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT && req.amount > 0i64 {
+        // Upstream `WorldlyContainer`: only `RESULT_SLOT` (6) may be extracted!
+        if req.slot_start != marrow.PORT_IO_SLOT_ANY && req.slot_start.to_u64() != LR_RESULT {
+            let _: bool = marrow.WorldWrite.port_io_reply(0i64, empty_v)
+            return
+        }
+        let cur: StoredStack = lr.slots[LR_RESULT]
+        if stack_is_empty(cur) || (req.resource_hash != 0u64 && (cur.item_hash != req.resource_hash || cur.meta_id != req.meta_id)) {
+            let _: bool = marrow.WorldWrite.port_io_reply(0i64, empty_v)
+            return
+        }
+        let want: u32 = if req.amount > cur.count.to_i64() { cur.count } else { req.amount.to_u32() }
+        if !req.simulate {
+            lr.slots[LR_RESULT] = if cur.count <= want { StoredStack.empty() } else { StoredStack { item_hash: cur.item_hash, count: cur.count - want, meta_id: cur.meta_id } }
+            st.lightrooms[idx] = lr
+            st.dirty = true
+            marrow.Save.mark_dirty()
+            sync_lightroom_world(st, lr)
+        }
+        let _: bool = marrow.WorldWrite.port_io_reply(want.to_i64(), empty_v)
+    }
+}
+
+/// Loot modification hook (`.LootModify`). Injects Exposure's 5 vanilla chest loot tables.
+pub fn on_loot_modify() needs { marrow.Core, marrow.WorldWrite } {
+    let .Some(info) = marrow.WorldWrite.loot_info() else { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].cfg.loot_chests {
+        let drops: Vec<RolledLoot> = roll_chest_loot(sl[0u64].ids, info.table_hash, mut sl[0u64].rng)
+        let i: u64 = 0u64
+        while i < drops.len() {
+            match drops[i] {
+                .Photo { aged, texture } => {
+                    let f: Frame = frame_from_texture(texture, .BlackAndWhite, .None)
+                    let mid: u32 = write_photo_meta(0u32, PhotographData { frame: f, exp_type: .BlackAndWhite, generation: 0u8 }, "")
+                    let ih: u64 = if aged { sl[0u64].ids.aged_photograph } else { sl[0u64].ids.photograph }
+                    let _: bool = marrow.WorldWrite.loot_edit(marrow.LootEdit { op: marrow.LOOT_EDIT_ADD, count: 1u32, meta_id: mid, flags: 0u32, a_hash: ih, b_hash: 0u64 })
+                },
+                .ChromaticFilm { variant } => {
+                    let fd: FilmData = build_shipwreck_chromatic_film(variant)
+                    let mid: u32 = write_film_meta(0u32, fd)
+                    let _: bool = marrow.WorldWrite.loot_edit(marrow.LootEdit { op: marrow.LOOT_EDIT_ADD, count: 1u32, meta_id: mid, flags: 0u32, a_hash: sl[0u64].ids.bw_film, b_hash: 0u64 })
+                },
+                .Plain { item_hash, count } => {
+                    let _: bool = marrow.WorldWrite.loot_edit(marrow.LootEdit { op: marrow.LOOT_EDIT_ADD, count: count, meta_id: 0u32, flags: 0u32, a_hash: item_hash, b_hash: 0u64 })
+                },
+            }
+            i += 1u64
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+/// Server command hook (`.CommandExec`) for `/exposure` and `/shader`.
+pub fn on_command_exec() needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let raw: str = marrow.Core.command_text()
+    let perm: u8 = (ev.flags & 0xFFu32).to_u8()
+    let cmd: ParsedCommand = parse_command(raw, perm)
+    if cmd == .Ignore { return }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    hk_command(mut sl[0u64], ev.player_id, cmd)
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_command(mut st: LiveState, pid: u32, cmd: ParsedCommand) needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let tick: u64 = marrow.Core.tick()
+    match cmd {
+        .Ignore => {},
+        .Denied { required } => notify_player(mut st, pid, false, "Permission denied (requires level $required)."),
+        .Error { message } => notify_player(mut st, pid, false, message),
+        .OpenConfig => {
+            let p: Vec<u8> = pkt_op(S2C_OPEN_CONFIG)
+            send_s2c(pid, p.view_of())
+        },
+        .ShowLatest { target_name, negative } => {
+            let entries: Vec<StackedPhotoEntry> = Vec.new<StackedPhotoEntry>()
+            let i: u64 = st.history.len()
+            while i > 0u64 {
+                i -= 1u64
+                if target_name.is_empty() || st.history[i].player_name == target_name {
+                    entries.push(StackedPhotoEntry { aged: false, photo: PhotographData { frame: frame_clone(st.history[i].frame), exp_type: st.history[i].frame.exp_type, generation: 0u8 }, custom_name: "" })
+                    if entries.len() >= 16u64 { break }
+                }
+            }
+            if entries.is_empty() {
+                notify_player(mut st, pid, false, "No exposures recorded yet.")
+            } else {
+                send_show_frames(pid, entries.view_of(), negative, negative)
+            }
+        },
+        .ShowId { id, negative } => {
+            if get_or_load_exposure(mut st, id) is .Some(ed) {
+                send_exposure_to_player(pid, id, ed)
+                let f: Frame = Frame.empty()
+                f.identifier = id.clone()
+                f.exp_type = ed.tag.exp_type
+                f.photographer = ed.tag.creator.clone()
+                let arr: [StackedPhotoEntry; 1] = [StackedPhotoEntry { aged: false, photo: PhotographData { frame: f, exp_type: ed.tag.exp_type, generation: 0u8 }, custom_name: "" }]
+                send_show_frames(pid, arr, negative, negative)
+            } else {
+                notify_player(mut st, pid, false, "Exposure '$id' not found.")
+            }
+        },
+        .ShowTexture { path, negative } => {
+            let f: Frame = frame_from_texture(path, .BlackAndWhite, .None)
+            let arr: [StackedPhotoEntry; 1] = [StackedPhotoEntry { aged: false, photo: PhotographData { frame: f, exp_type: .BlackAndWhite, generation: 0u8 }, custom_name: "" }]
+            send_show_frames(pid, arr, negative, negative)
+        },
+        .LoadPng { rel_path } => {
+            if pid == 0u32 { notify_player(mut st, 0u32, false, "Player required for /exposure load."); return }
+            let uid: u64 = alloc_uid(mut st)
+            let eid: str = "load_${pid}_$uid"
+            st.expected_uploads.push(ExpectedUpload {
+                player_id: pid, exposure_id: eid.clone(), exp_type: .Color,
+                is_projection: false, give_photograph: true, camera_slot: 0xFFFFu16,
+                expire_tick: tick + st.cfg.projecting_timeout_ticks.to_u64(),
+            })
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+            b.push_byte(S2C_LOAD_LOCAL_PNG)
+            wr_str(mut b, eid, MAX_EXPOSURE_ID_BYTES)
+            wr_str(mut b, rel_path, MAX_RENAME_BYTES)
+            b.push_u32_le(st.cfg.default_frame_size)
+            b.push_byte(1u8)
+            b.push_byte(0u8)
+            wr_str(mut b, PALETTE_ID_MAP_COLORS_PLUS, 128u64)
+            wr_bool(mut b, false)
+            let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+            send_s2c(pid, pkt.view_of())
+            notify_player(mut st, pid, false, "Loading config/exposure/$rel_path ...")
+        },
+        .Expose { .. } => {
+            notify_player(mut st, pid, false, "Live world capture is blocked on Marrow core GAP-EXP-01 (pre-HUD framebuffer readback).")
+        },
+        .ExportId { id, size, .. } => {
+            notify_player(mut st, pid, false, "PNG export of '$id' (x$size) is blocked on Marrow core GAP-EXP-04 (sandboxed file write).")
+        },
+        .ExportAll { size, .. } => {
+            notify_player(mut st, pid, false, "PNG export of ${st.exposure_ids.len()} exposures (x$size) is blocked on Marrow core GAP-EXP-04 (sandboxed file write).")
+        },
+        .ExportStop => notify_player(mut st, pid, false, "No active export task."),
+        .PaletteList => {
+            let msg: str = "Palettes (${st.reg.palettes.len()}): "
+            let i: u64 = 0u64
+            while i < st.reg.palettes.len() {
+                if i > 0u64 { msg.push(", ") }
+                msg.push(st.reg.palettes[i].id)
+                i += 1u64
+            }
+            notify_player(mut st, pid, false, msg)
+        },
+        .PaletteExport { palette_id, rel_path, .. } => {
+            notify_player(mut st, pid, false, "Exporting palette '$palette_id' to '$rel_path' is blocked on Marrow core GAP-EXP-04 (sandboxed file write).")
+        },
+        .DebugClearCache => {
+            let p: Vec<u8> = pkt_op(S2C_CLEAR_CACHE)
+            send_s2c(pid, p.view_of())
+            notify_player(mut st, pid, false, "Cleared Exposure rendering cache.")
+        },
+        .DebugHighlightEntities => {
+            st.debug_highlight_entities = !st.debug_highlight_entities
+            let s: str = if st.debug_highlight_entities { "ON" } else { "OFF" }
+            notify_player(mut st, pid, false, "Highlight entities in frame: $s")
+        },
+        .DebugExposeRgb => {
+            notify_player(mut st, pid, false, "expose_rgb is blocked on Marrow core GAP-EXP-01 (pre-HUD framebuffer readback).")
+        },
+        .DebugChromaticLastThree => {
+            if st.history.len() < 3u64 {
+                notify_player(mut st, pid, false, "Need at least 3 recorded exposures in history.")
+                return
+            }
+            let n: u64 = st.history.len()
+            let rf: Frame = frame_clone(st.history[n - 3u64].frame)
+            let gf: Frame = frame_clone(st.history[n - 2u64].frame)
+            let bf: Frame = frame_clone(st.history[n - 1u64].frame)
+            if combine_chromatic_frames(mut st, pid, rf, gf, bf) is .Some(cf) {
+                let pmid: u32 = write_photo_meta(0u32, PhotographData { frame: cf, exp_type: .Color, generation: 0u8 }, "")
+                give_or_drop(mut st, pid, StoredStack { item_hash: st.ids.photograph, count: 1u32, meta_id: pmid })
+                notify_player(mut st, pid, false, "Created chromatic photograph from last 3 exposures.")
+            } else {
+                notify_player(mut st, pid, false, "Failed to combine last 3 exposures.")
+            }
+        },
+        .DebugDevelopFilm { replace_original } => {
+            let slot: u16 = hand_slot(pid, 0u8)
+            let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, slot))
+            if !is_film_roll(st.ids, held.item_hash) {
+                notify_player(mut st, pid, false, "Hold an undeveloped film roll in your main hand.")
+                return
+            }
+            let dev_h: u64 = if is_color_film_roll(st.ids, held.item_hash) { st.ids.dev_color_film } else { st.ids.dev_bw_film }
+            let dev: StoredStack = StoredStack { item_hash: dev_h, count: 1u32, meta_id: held.meta_id }
+            if replace_original && held.count == 1u32 {
+                let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(dev))
+            } else {
+                if replace_original {
+                    let _: bool = marrow.WorldWrite.set_player_slot(pid, slot, stored_to_handle(StoredStack { item_hash: held.item_hash, count: held.count - 1u32, meta_id: held.meta_id }))
+                }
+                give_or_drop(mut st, pid, dev)
+            }
+            notify_player(mut st, pid, false, "Developed film roll.")
+        },
+        .ShaderApply { target, shader } => {
+            if find_filter_params_by_shader(st.reg, shader).is_none() {
+                notify_player(mut st, pid, false, "Unknown Exposure shader '$shader'.")
+                return
+            }
+            let p: Vec<u8> = pkt_op_str(S2C_SHADER_APPLY, shader, 192u64)
+            let tpid: u32 = resolve_target_player(pid, target)
+            if tpid != 0u32 {
+                send_s2c(tpid, p.view_of())
+                notify_player(mut st, pid, false, "Applied shader $shader.")
+            } else {
+                notify_player(mut st, pid, false, "Target player '$target' not found.")
+            }
+        },
+        .ShaderRemove { target } => {
+            let p: Vec<u8> = pkt_op_str(S2C_SHADER_APPLY, "", 192u64)
+            let tpid: u32 = resolve_target_player(pid, target)
+            if tpid != 0u32 {
+                send_s2c(tpid, p.view_of())
+                notify_player(mut st, pid, false, "Removed shader.")
+            } else {
+                notify_player(mut st, pid, false, "Target player '$target' not found.")
+            }
+        },
+    }
+}
+
+priv fn resolve_target_player(sender: u32, target: str) -> u32 needs { marrow.WorldRead } {
+    if target == "@s" || target == "@p" || target.is_empty() { return sender }
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let i: u64 = 0u64
+    while i < n.to_u64() && i < 128u64 {
+        if marrow.WorldRead.player_name(pids[i]) == target { return pids[i] }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Serverbound network hook (`.NetC2s`). Rate-limited, zero-trust, fail-closed.
+pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tick: u64 = marrow.Core.tick()
+    let buf: Vec<u8> = Vec.filled<u8>(CHUNK_PAYLOAD_BYTES + 256u64, 0u8)
+    let ch_main: u64 = net_chan_main()
+    let ch_data: u64 = net_chan_data()
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        let .Some((pid, len)) = marrow.Net.recv(ch_main, mut buf.view_of_mut()) else { break }
+        guard += 1u32
+        if pid != 0u32 && len > 0u32 && len.to_u64() <= 2048u64 && rate_limit_allow(mut sl[0u64].rate_main, pid, tick, RATE_LIMIT_MAIN_PER_SEC) {
+            hk_c2s_main(mut sl[0u64], pid, tick, buf.view_of()[0u64..len.to_u64()])
+        }
+    }
+    guard = 0u32
+    while guard < 64u32 {
+        let .Some((pid, len)) = marrow.Net.recv(ch_data, mut buf.view_of_mut()) else { break }
+        guard += 1u32
+        if pid != 0u32 && len > 0u32 && len.to_u64() <= buf.len() && rate_limit_allow(mut sl[0u64].rate_data, pid, tick, RATE_LIMIT_DATA_PER_SEC) {
+            hk_c2s_data(mut sl[0u64], pid, tick, buf.view_of()[0u64..len.to_u64()])
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn hk_c2s_data(mut st: LiveState, pid: u32, tick: u64, pkt: [u8]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(eid) = peek_chunk_exposure_id(pkt) else { return }
+    // Anti-DoS: require a live `ExpectedUpload` whitelist entry for `(pid, eid)`!
+    let exp_i: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.expected_uploads.len() {
+        if st.expected_uploads[i].player_id == pid && st.expected_uploads[i].exposure_id == eid {
+            exp_i = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(ei) = exp_i else { return }
+    let .Some((done_id, ed0)) = feed_exposure_chunk(mut st.srv_inflight, pid, tick, pkt) else { return }
+    let eu: ExpectedUpload = try { st.expected_uploads.swap_remove(ei)? } catch { std.NotFound { .. } => return }
+    let ed: ExposureData = ed0
+    let (uhi, ulo): (u64, u64) = marrow.WorldRead.player_uuid(pid) ?? (0u64, 0u64)
+    let pname: str = marrow.WorldRead.player_name(pid)
+    // Stamp authoritative server-side creator identity (never trust client-supplied creator!).
+    ed.tag.creator = pname.clone()
+    ed.tag.creator_uuid_hi = uhi
+    ed.tag.creator_uuid_lo = ulo
+    ed.tag.exp_type = eu.exp_type
+    ed.tag.projected = eu.is_projection
+    ed.tag.loaded = eu.give_photograph
+    let _: bool = store_exposure(mut st, done_id.clone(), ed)
+
+    let f: Frame = Frame.empty()
+    f.identifier = done_id.clone()
+    f.exp_type = eu.exp_type
+    f.photographer = pname
+    f.photographer_uuid_hi = uhi
+    f.photographer_uuid_lo = ulo
+    f.flags = if eu.is_projection { FRAME_FLAG_PROJECTED } else { FRAME_FLAG_LOADED }
+    push_frame_history(mut st, pid, f)
+
+    if eu.give_photograph {
+        let pmid: u32 = write_photo_meta(0u32, PhotographData { frame: f, exp_type: eu.exp_type, generation: 0u8 }, "")
+        give_or_drop(mut st, pid, StoredStack { item_hash: st.ids.photograph, count: 1u32, meta_id: pmid })
+        notify_player(mut st, pid, false, "Loaded exposure '$done_id' (${ed.width}x${ed.height}).")
+    } else if eu.is_projection && eu.camera_slot != 0xFFFFu16 {
+        let cur: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, eu.camera_slot))
+        if cur.item_hash == st.ids.camera {
+            let cd: CameraData = read_camera_data_hydrated(cur.meta_id)
+            let fs: StoredStack = cd.attachments[ATT_FILM]
+            if is_film_roll(st.ids, fs.item_hash) {
+                let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+                if fd.frames.len() < fd.max_frames.to_u64() {
+                    fd.frames.push(frame_clone(f))
+                    let is_last: bool = fd.frames.len() >= fd.max_frames.to_u64()
+                    let fmid: u32 = write_film_meta(fs.meta_id, fd)
+                    cd.attachments[ATT_FILM].meta_id = fmid
+                    // Consume the Interplanar Projector in survival (matches upstream).
+                    if !player_is_creative(pid) && cd.attachments[ATT_FILTER].item_hash == st.ids.projector {
+                        cd.attachments[ATT_FILTER] = StoredStack.empty()
+                    }
+                    let cmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, cur.meta_id, cd)
+                    let _: bool = marrow.WorldWrite.set_player_slot(pid, eu.camera_slot, stored_to_handle(StoredStack { item_hash: st.ids.camera, count: 1u32, meta_id: cmid }))
+                    let dim: i32 = marrow.WorldRead.player_dim(pid)
+                    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+                    play_exp_sound(if is_last { SND_FILM_ADVANCE_LAST } else { SND_FILM_ADVANCE }, dim, pos, 0.9f32, 1.0f32)
+                    let _: bool = marrow.WorldWrite.player_award_stat(pid, marrow.STAT_CUSTOM, content.id_hash(EXP_NS, STAT_FRAMES_EXPOSED), 1i32)
+                    let _: bool = marrow.WorldWrite.trigger_criterion(pid, content.id_hash(EXP_NS, TRIG_PROJECT_IMAGE), st.ids.projector, 0u32, "")
+                    let _: bool = marrow.WorldWrite.trigger_criterion(pid, content.id_hash(EXP_NS, TRIG_FRAME_EXPOSED), st.ids.camera, cmid, "")
+                    send_viewfinder_sync(st, pid, cd.active, false, 0u64, cd, 0u32)
+                }
+            }
+        }
+    }
+    let chg: Vec<u8> = pkt_op_str(S2C_EXPOSURE_CHANGED, done_id, MAX_EXPOSURE_ID_BYTES)
+    send_s2c(pid, chg.view_of())
+}
+
+priv fn hk_c2s_main(mut st: LiveState, pid: u32, tick: u64, pkt: [u8]) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let r: BinReader = BinReader.new()
+    let op: u8 = rd_u8(mut r, pkt)
+    if op == C2S_CLOSE_SCREEN {
+        close_server_session(mut st, pid)
+        return
+    }
+    if op == C2S_CAMERA_DEACTIVATE {
+        deactivate_camera(mut st, pid, true)
+        return
+    }
+    if op == C2S_CAMERA_RELEASE {
+        trigger_camera_release_or_timer(mut st, pid, tick)
+        return
+    }
+    if op == C2S_CAMERA_SETTING && pkt.len() == 7u64 {
+        let kind: u8 = rd_u8(mut r, pkt)
+        let uv: u8 = rd_u8(mut r, pkt)
+        let fv: f32 = rd_f32(mut r, pkt)
+        if r.failed { return }
+        let .Some(ai_) = find_active_cam(st, pid) else { return }
+        let ac: ActiveCameraRef = st.active_cams[ai_]
+        if ac.on_stand { return }
+        let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, ac.slot))
+        if held.item_hash != st.ids.camera { return }
+        let cd: CameraData = read_camera_data_hydrated(held.meta_id)
+        let dim: i32 = marrow.WorldRead.player_dim(pid)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        if kind == CAM_SET_SHUTTER && uv < SHUTTER_SPEED_COUNT {
+            cd.shutter_idx = uv
+            play_exp_sound(SND_CAMERA_DIAL_CLICK, dim, pos, 0.7f32, 1.0f32)
+        } else if kind == CAM_SET_GUIDE && uv <= 3u8 {
+            cd.guide = if uv == 1u8 { .Crosshair } else if uv == 2u8 { .Quads } else if uv == 3u8 { .RuleOfThirds } else { .None }
+            play_exp_sound(SND_CAMERA_BUTTON_CLICK, dim, pos, 0.6f32, 1.0f32)
+        } else if kind == CAM_SET_TIMER && uv <= 4u8 {
+            cd.self_timer = if uv == 1u8 { .One } else if uv == 2u8 { .Two } else if uv == 3u8 { .Five } else if uv == 4u8 { .Ten } else { .Off }
+            play_exp_sound(SND_CAMERA_BUTTON_CLICK, dim, pos, 0.6f32, 1.0f32)
+        } else if kind == CAM_SET_FLASH && uv <= 2u8 && !stack_is_empty(cd.attachments[ATT_FLASH]) {
+            cd.flash_mode = if uv == 1u8 { .On } else if uv == 2u8 { .Auto } else { .Off }
+            play_exp_sound(SND_CAMERA_BUTTON_CLICK, dim, pos, 0.6f32, 1.0f32)
+        } else if kind == CAM_SET_ZOOM && fv >= 0.0f32 && fv <= 1.0f32 {
+            cd.zoom = fv
+            play_exp_sound(SND_CAMERA_LENS_RING_CLICK, dim, pos, 0.6f32, 0.9f32 + fv * 0.25f32)
+        } else if kind == CAM_SET_SELFIE && uv <= 1u8 {
+            cd.selfie = uv == 1u8
+            play_exp_sound(SND_CAMERA_LENS_RING_CLICK, dim, pos, 0.7f32, 1.0f32)
+        } else { return }
+        let cmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, held.meta_id, cd)
+        let _: bool = marrow.WorldWrite.set_player_slot(pid, ac.slot, stored_to_handle(StoredStack { item_hash: st.ids.camera, count: 1u32, meta_id: cmid }))
+        send_viewfinder_sync(st, pid, true, false, 0u64, cd, 0u32)
+        return
+    }
+    if op == C2S_SLOT_CLICK && pkt.len() == 8u64 {
+        let sid: u16 = rd_u16(mut r, pkt)
+        let area: u8 = rd_u8(mut r, pkt)
+        let slot: u16 = rd_u16(mut r, pkt)
+        let act: u8 = rd_u8(mut r, pkt)
+        let aux: u8 = rd_u8(mut r, pkt)
+        if r.failed { return }
+        hk_c2s_slot_click(mut st, pid, sid, area, slot, act, aux)
+        return
+    }
+    if op == C2S_LIGHTROOM_ACTION && pkt.len() == 2u64 {
+        let act: u8 = rd_u8(mut r, pkt)
+        let .Some(si) = find_session(st, pid) else { return }
+        let sess: ServerSession = st.sessions[si]
+        if sess.screen != SCREEN_LIGHTROOM { return }
+        if !player_in_reach(pid, sess.dim, sess.x.to_f64() + 0.5f64, sess.y.to_f64() + 0.5f64, sess.z.to_f64() + 0.5f64) { return }
+        let .Some(li) = find_lightroom(st, sess.dim, sess.x, sess.y, sess.z) else { return }
+        st.lightrooms[li].last_player_id = pid
+        if act == 0u8 && st.lightrooms[li].selected_frame > 0u16 {
+            st.lightrooms[li].selected_frame -= 1u16
+            st.lightrooms[li].printing = false; st.lightrooms[li].progress = 0u32; st.lightrooms[li].print_time = 0u32
+            sync_lightroom_viewers(st, st.lightrooms[li])
+        } else if act == 1u8 {
+            let fs: StoredStack = st.lightrooms[li].slots[LR_FILM]
+            if is_developed_film(st.ids, fs.item_hash) {
+                let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+                if st.lightrooms[li].selected_frame.to_u64() + 1u64 < fd.frames.len() {
+                    st.lightrooms[li].selected_frame += 1u16
+                    st.lightrooms[li].printing = false; st.lightrooms[li].progress = 0u32; st.lightrooms[li].print_time = 0u32
+                    sync_lightroom_viewers(st, st.lightrooms[li])
+                }
+            }
+        } else if act == 2u8 {
+            let _: bool = start_lightroom_print(mut st, li, false)
+        } else if act == 3u8 && player_is_creative(pid) {
+            finish_lightroom_print(mut st, li, true)
+        } else if act == 4u8 && st.lightrooms[li].refracted {
+            st.lightrooms[li].mode = match st.lightrooms[li].mode { .Regular => .Chromatic, .Chromatic => .Regular }
+            st.lightrooms[li].printing = false; st.lightrooms[li].progress = 0u32; st.lightrooms[li].print_time = 0u32
+            sync_lightroom_viewers(st, st.lightrooms[li])
+        }
+        return
+    }
+    if op == C2S_ALBUM_NOTE {
+        let pg: u64 = rd_u8(mut r, pkt).to_u64()
+        let note: str = sanitize_text(rd_str(mut r, pkt, MAX_ALBUM_NOTE_BYTES), MAX_ALBUM_NOTE_BYTES, true)
+        if r.failed || pg >= MAX_ALBUM_PAGES { return }
+        let .Some(si) = find_session(st, pid) else { return }
+        let sess: ServerSession = st.sessions[si]
+        if sess.screen != SCREEN_ALBUM { return }
+        let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, sess.item_slot))
+        if held.item_hash != st.ids.album { return }
+        let ad: AlbumData = read_album_data(held.meta_id)
+        ad.pages[pg].note = note
+        let nmid: u32 = write_album_meta(held.meta_id, ad)
+        let _: bool = marrow.WorldWrite.set_player_slot(pid, sess.item_slot, stored_to_handle(StoredStack { item_hash: st.ids.album, count: 1u32, meta_id: nmid }))
+        return
+    }
+    if op == C2S_ALBUM_PHOTO && pkt.len() == 5u64 {
+        let pg: u64 = rd_u8(mut r, pkt).to_u64()
+        let act: u8 = rd_u8(mut r, pkt)
+        let islot: u16 = rd_u16(mut r, pkt)
+        if r.failed || pg >= MAX_ALBUM_PAGES { return }
+        let .Some(si) = find_session(st, pid) else { return }
+        let sess: ServerSession = st.sessions[si]
+        if sess.screen != SCREEN_ALBUM { return }
+        let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, sess.item_slot))
+        if held.item_hash != st.ids.album { return }
+        let ad: AlbumData = read_album_data(held.meta_id)
+        let dim: i32 = marrow.WorldRead.player_dim(pid)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        if act == 0u8 && !ad.pages[pg].has_photo && islot < 36u16 && islot != sess.item_slot {
+            let ps: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, islot))
+            if is_photograph(st.ids, ps.item_hash) {
+                ad.pages[pg].has_photo = true
+                ad.pages[pg].aged = ps.item_hash == st.ids.aged_photograph
+                ad.pages[pg].photo = read_photo_data(ps.meta_id)
+                ad.pages[pg].photo_name = read_custom_name(ps.item_hash, ps.meta_id)
+                let _: bool = marrow.WorldWrite.set_player_slot(pid, islot, marrow.stack_handle_empty())
+                let nmid: u32 = write_album_meta(held.meta_id, ad)
+                let _: bool = marrow.WorldWrite.set_player_slot(pid, sess.item_slot, stored_to_handle(StoredStack { item_hash: st.ids.album, count: 1u32, meta_id: nmid }))
+                play_exp_sound(SND_PHOTO_PLACE, dim, pos, 0.8f32, 1.0f32)
+                send_album_sync(pid, true, false, sess.item_slot, "", "", ad.pages.view_of(), false)
+            }
+        } else if act == 1u8 && ad.pages[pg].has_photo {
+            let pmid: u32 = write_photo_meta(0u32, ad.pages[pg].photo, ad.pages[pg].photo_name)
+            let ph: u64 = if ad.pages[pg].aged { st.ids.aged_photograph } else { st.ids.photograph }
+            ad.pages[pg].has_photo = false
+            ad.pages[pg].photo = PhotographData.empty()
+            ad.pages[pg].photo_name = ""
+            let nmid: u32 = write_album_meta(held.meta_id, ad)
+            let _: bool = marrow.WorldWrite.set_player_slot(pid, sess.item_slot, stored_to_handle(StoredStack { item_hash: st.ids.album, count: 1u32, meta_id: nmid }))
+            give_or_drop(mut st, pid, StoredStack { item_hash: ph, count: 1u32, meta_id: pmid })
+            play_exp_sound(SND_PHOTO_BREAK, dim, pos, 0.8f32, 1.0f32)
+            send_album_sync(pid, true, false, sess.item_slot, "", "", ad.pages.view_of(), false)
+        }
+        return
+    }
+    if op == C2S_ALBUM_SIGN {
+        let title: str = sanitize_text(rd_str(mut r, pkt, MAX_ALBUM_TITLE_BYTES).trim(), MAX_ALBUM_TITLE_BYTES, false)
+        if r.failed || title.is_empty() { return }
+        let .Some(si) = find_session(st, pid) else { return }
+        let sess: ServerSession = st.sessions[si]
+        if sess.screen != SCREEN_ALBUM { return }
+        let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, sess.item_slot))
+        if held.item_hash != st.ids.album { return }
+        let ad: AlbumData = read_album_data(held.meta_id)
+        let last_non_empty: u64 = 1u64
+        let i: u64 = 0u64
+        while i < ad.pages.len() {
+            if ad.pages[i].has_photo || !ad.pages[i].note.trim().is_empty() { last_non_empty = i + 1u64 }
+            i += 1u64
+        }
+        let trimmed: Vec<AlbumPage> = Vec.with_capacity<AlbumPage>(last_non_empty)
+        i = 0u64
+        while i < last_non_empty { trimmed.push(album_page_clone(ad.pages[i])); i += 1u64 }
+        let sa: SignedAlbumData = SignedAlbumData { title: title, author: marrow.WorldRead.player_name(pid), pages: move trimmed }
+        let smid: u32 = write_signed_album_meta(sa, st.cfg.signed_album_glint)
+        let _: bool = marrow.WorldWrite.set_player_slot(pid, sess.item_slot, stored_to_handle(StoredStack { item_hash: st.ids.signed_album, count: 1u32, meta_id: smid }))
+        play_exp_sound(SND_WRITE, marrow.WorldRead.player_dim(pid), marrow.WorldRead.player_pos(pid), 0.9f32, 1.0f32)
+        close_server_session(mut st, pid)
+        return
+    }
+    if op == C2S_ITEM_RENAME {
+        let nm: str = sanitize_text(rd_str(mut r, pkt, MAX_RENAME_BYTES).trim(), 50u64, false)
+        if r.failed { return }
+        let .Some(si) = find_session(st, pid) else { return }
+        let sess: ServerSession = st.sessions[si]
+        if sess.screen != SCREEN_ITEM_RENAME { return }
+        let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, sess.item_slot))
+        if !is_film_roll(st.ids, held.item_hash) { return }
+        let nmid: u32 = write_custom_name_meta(held.meta_id, nm)
+        let _: bool = marrow.WorldWrite.set_player_slot(pid, sess.item_slot, stored_to_handle(StoredStack { item_hash: held.item_hash, count: held.count, meta_id: nmid }))
+        play_exp_sound(SND_WRITE, marrow.WorldRead.player_dim(pid), marrow.WorldRead.player_pos(pid), 0.8f32, 1.0f32)
+        return
+    }
+    if op == C2S_EXPOSURE_REQUEST {
+        let eid: str = rd_str(mut r, pkt, MAX_EXPOSURE_ID_BYTES)
+        if r.failed || !is_safe_exposure_id(eid) { return }
+        if get_or_load_exposure(mut st, eid) is .Some(ed) {
+            send_exposure_to_player(pid, eid, ed)
+        }
+        return
+    }
+    if op == C2S_PROJECT_FAILED {
+        let eid: str = rd_str(mut r, pkt, MAX_EXPOSURE_ID_BYTES)
+        let code: str = sanitize_text(rd_str(mut r, pkt, 64u64), 32u64, false)
+        if r.failed { return }
+        let i: u64 = 0u64
+        while i < st.expected_uploads.len() {
+            if st.expected_uploads[i].player_id == pid && st.expected_uploads[i].exposure_id == eid {
+                let eu: ExpectedUpload = try { st.expected_uploads.swap_remove(i)? } catch { std.NotFound { .. } => return }
+                if eu.is_projection && eu.camera_slot != 0xFFFFu16 {
+                    let cur: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, eu.camera_slot))
+                    if cur.item_hash == st.ids.camera {
+                        let cd: CameraData = read_camera_data_hydrated(cur.meta_id)
+                        if cd.attachments[ATT_FILTER].item_hash == st.ids.projector {
+                            let pd: ProjectorData = read_projector_data(cd.attachments[ATT_FILTER].meta_id)
+                            let bmid: u32 = write_projector_meta(cd.attachments[ATT_FILTER].meta_id, ProjectorData { mode: pd.mode, error_code: code.clone() })
+                            cd.attachments[ATT_FILTER] = StoredStack { item_hash: st.ids.broken_projector, count: 1u32, meta_id: bmid }
+                            let cmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, cur.meta_id, cd)
+                            let _: bool = marrow.WorldWrite.set_player_slot(pid, eu.camera_slot, stored_to_handle(StoredStack { item_hash: st.ids.camera, count: 1u32, meta_id: cmid }))
+                            play_exp_sound(SND_BSOD, marrow.WorldRead.player_dim(pid), marrow.WorldRead.player_pos(pid), 0.9f32, 1.0f32)
+                            send_viewfinder_sync(st, pid, cd.active, false, 0u64, cd, 0u32)
+                        }
+                    }
+                } else {
+                    notify_player(mut st, pid, false, "Failed to load PNG: $code")
+                }
+                return
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn hk_c2s_slot_click(mut st: LiveState, pid: u32, sid: u16, area: u8, slot: u16, act: u8, aux: u8) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(si) = find_session(st, pid) else { return }
+    let sess: ServerSession = st.sessions[si]
+    if sess.screen != sid { return }
+    let before_inv: [StoredStack; 36] = read_player_inv(pid)
+    let after_inv: [StoredStack; 36] = before_inv
+    let carried: StoredStack = sess.carried
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+
+    if sid == SCREEN_LIGHTROOM {
+        if !player_in_reach(pid, sess.dim, sess.x.to_f64() + 0.5f64, sess.y.to_f64() + 0.5f64, sess.z.to_f64() + 0.5f64) { return }
+        let .Some(li) = find_lightroom(st, sess.dim, sess.x, sess.y, sess.z) else { return }
+        let lr: LightroomState = st.lightrooms[li]
+        let prev_film: StoredStack = lr.slots[LR_FILM]
+        let out: SlotClickOutcome = apply_container_click(st.ids, st.reg, false, mut lr.slots, mut after_inv, mut carried, 0xFFFFu16, area, slot, act, aux)
+        if !out.changed { return }
+        if lr.slots[LR_FILM] != prev_film {
+            lr.selected_frame = 0u16
+            lr.printing = false; lr.progress = 0u32; lr.print_time = 0u32
+        }
+        let k: u64 = 0u64
+        while k < LR_SLOTS { shadow_meta(mut st, lr.slots[k].meta_id); k += 1u64 }
+        shadow_meta(mut st, carried.meta_id)
+        if out.took_result && lr.stored_xp > 0u32 {
+            let _: i32 = marrow.WorldWrite.player_add_xp(pid, lr.stored_xp.to_i32())
+            lr.stored_xp = 0u32
+        }
+        st.lightrooms[li] = lr
+        st.sessions[si].carried = carried
+        write_player_inv_diff(mut st, pid, before_inv, after_inv)
+        if !stack_is_empty(out.dropped) { drop_stack_at(mut st, dim, pos, out.dropped) }
+        st.dirty = true; marrow.Save.mark_dirty()
+        sync_lightroom_world(st, lr)
+        sync_lightroom_viewers(st, lr)
+        return
+    }
+
+    if sid == SCREEN_CAMERA_ATTACHMENTS {
+        if sess.stand_uid != 0u64 {
+            let sti_opt: Option<u64> = .None
+            let k: u64 = 0u64
+            while k < st.stands.len() { if st.stands[k].uid == sess.stand_uid { sti_opt = .Some(k); break }; k += 1u64 }
+            let .Some(sti) = sti_opt else { return }
+            if !player_in_reach(pid, st.stands[sti].dim, st.stands[sti].x, st.stands[sti].y, st.stands[sti].z) { return }
+            if stack_is_empty(st.stands[sti].camera) { return }
+            let cd: CameraData = read_camera_data_hydrated(st.stands[sti].camera.meta_id)
+            let prev_atts: [StoredStack; 4] = cd.attachments
+            let out: SlotClickOutcome = apply_container_click(st.ids, st.reg, true, mut cd.attachments, mut after_inv, mut carried, 0xFFFFu16, area, slot, act, aux)
+            if !out.changed { return }
+            play_att_diff_sound(prev_atts, cd.attachments, dim, pos)
+            let cmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, st.stands[sti].camera.meta_id, cd)
+            st.stands[sti].camera.meta_id = cmid
+            shadow_meta(mut st, cmid)
+            shadow_meta(mut st, carried.meta_id)
+            st.sessions[si].carried = carried
+            write_player_inv_diff(mut st, pid, before_inv, after_inv)
+            if !stack_is_empty(out.dropped) { drop_stack_at(mut st, dim, pos, out.dropped) }
+            st.dirty = true; marrow.Save.mark_dirty()
+            sync_world_entities(st, 0u32)
+            send_camera_att_sync(pid, cd, true, 0xFFFFu16, carried, false)
+        } else {
+            let held: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(pid, sess.item_slot))
+            if held.item_hash != st.ids.camera { return }
+            let cd: CameraData = read_camera_data_hydrated(held.meta_id)
+            let prev_atts: [StoredStack; 4] = cd.attachments
+            let out: SlotClickOutcome = apply_container_click(st.ids, st.reg, true, mut cd.attachments, mut after_inv, mut carried, sess.item_slot, area, slot, act, aux)
+            if !out.changed { return }
+            play_att_diff_sound(prev_atts, cd.attachments, dim, pos)
+            let cmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, held.meta_id, cd)
+            shadow_meta(mut st, carried.meta_id)
+            st.sessions[si].carried = carried
+            write_player_inv_diff(mut st, pid, before_inv, after_inv)
+            let _: bool = marrow.WorldWrite.set_player_slot(pid, sess.item_slot, stored_to_handle(StoredStack { item_hash: st.ids.camera, count: 1u32, meta_id: cmid }))
+            if !stack_is_empty(out.dropped) { drop_stack_at(mut st, dim, pos, out.dropped) }
+            send_camera_att_sync(pid, cd, false, sess.item_slot, carried, false)
+        }
+    }
+}
+
+priv fn play_att_diff_sound(before: [StoredStack; 4], after: [StoredStack; 4], dim: i32, pos: marrow.Vec3d) needs { marrow.WorldWrite } {
+    if before[ATT_FILM] != after[ATT_FILM] {
+        play_exp_sound(if stack_is_empty(after[ATT_FILM]) { SND_FILM_REMOVED } else { SND_FILM_ADVANCE }, dim, pos, 0.85f32, 1.0f32)
+    } else if before[ATT_FLASH] != after[ATT_FLASH] {
+        play_exp_sound(SND_CAMERA_GENERIC_CLICK, dim, pos, 0.6f32, if stack_is_empty(after[ATT_FLASH]) { 0.95f32 } else { 1.15f32 })
+    } else if before[ATT_LENS] != after[ATT_LENS] {
+        play_exp_sound(if stack_is_empty(after[ATT_LENS]) { SND_LENS_REMOVE } else { SND_LENS_INSERT }, dim, pos, 0.85f32, 1.0f32)
+    } else if before[ATT_FILTER] != after[ATT_FILTER] {
+        play_exp_sound(if stack_is_empty(after[ATT_FILTER]) { SND_FILTER_REMOVE } else { SND_FILTER_INSERT }, dim, pos, 0.8f32, 1.0f32)
+    }
+}
+
+/// Clientbound network hook (`.NetS2c`).
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tick: u64 = marrow.Core.tick()
+    let buf: Vec<u8> = Vec.filled<u8>(64_000u64, 0u8)
+    let ch_main: u64 = net_chan_main()
+    let ch_data: u64 = net_chan_data()
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        let .Some((_, len)) = marrow.Net.recv(ch_main, mut buf.view_of_mut()) else { break }
+        guard += 1u32
+        if len > 0u32 && len.to_u64() <= buf.len() {
+            hk_s2c_main(mut sl[0u64], buf.view_of()[0u64..len.to_u64()])
+        }
+    }
+    guard = 0u32
+    while guard < 64u32 {
+        let .Some((_, len)) = marrow.Net.recv(ch_data, mut buf.view_of_mut()) else { break }
+        guard += 1u32
+        if len > 0u32 && len.to_u64() <= buf.len() {
+            if feed_exposure_chunk(mut sl[0u64].cli_inflight, 0u32, tick, buf.view_of()[0u64..len.to_u64()]) is .Some((eid, ed)) {
+                sl[0u64].exposures.insert(eid.clone(), ed)
+                sl[0u64].ui.pending_invalidate_ids.push(eid)
+            }
+        }
+    }
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+priv fn open_client_screen(mut ui: ClientUiState, sid: u16) needs { marrow.Ui } {
+    ui.return_screen = SCREEN_NONE
+    ui.saw_host_screen = false
+    let fl: u32 = if sid == SCREEN_CONFIG { marrow.SCREEN_FLAG_ALLOW_OVER_MENU } else { 0u32 }
+    if marrow.Ui.open_local_screen_ex(sid, fl) {
+        ui.screen = sid
+    } else {
+        ui.pending_open_screen = sid
+    }
+}
+
+priv fn hk_s2c_main(mut st: LiveState, pkt: [u8]) needs { marrow.Ui } {
+    let r: BinReader = BinReader.new()
+    let op: u8 = rd_u8(mut r, pkt)
+    if op == S2C_VIEWFINDER_SYNC {
+        let active: bool = rd_bool(mut r, pkt)
+        if !active {
+            if !st.cfg.keep_post_effect { st.ui.shader_override = "" }
+            st.ui.vf = ClientViewfinder.empty()
+            if st.ui.screen == SCREEN_CAMERA_CONTROLS {
+                st.ui.screen = SCREEN_NONE
+                let _: bool = marrow.Ui.close_local_screen()
+            }
+            return
+        }
+        let on_stand: bool = rd_bool(mut r, pkt)
+        let suid: u64 = rd_u64(mut r, pkt)
+        let cb_raw: Vec<u8> = rd_bytes(mut r, pkt, 32_768u64)
+        let .Some(cb) = decode_camera_blob(cb_raw.view_of()) else { return }
+        let has_f: bool = rd_bool(mut r, pkt)
+        let ff: u16 = if has_f { rd_u16(mut r, pkt) } else { 0u16 }
+        let fm: u16 = if has_f { rd_u16(mut r, pkt) } else { 0u16 }
+        let fc: bool = if has_f { rd_bool(mut r, pkt) } else { false }
+        let bsod: str = rd_str(mut r, pkt, 64u64)
+        let fmin: u16 = rd_u16(mut r, pkt)
+        let fmax: u16 = rd_u16(mut r, pkt)
+        let trem: u32 = rd_u32(mut r, pkt)
+        if r.failed { return }
+        let anim: u32 = st.ui.vf.shutter_anim_ticks
+        st.ui.vf = ClientViewfinder {
+            active: true, on_stand: on_stand, stand_uid: suid, cam: cb.data,
+            film_frames: ff, film_max: fm, has_film: has_f, film_is_color: fc,
+            bsod_error: bsod, focal_range: FocalRange { min_mm: fmin, max_mm: fmax },
+            shutter_anim_ticks: anim, timer_rem_ticks: trem,
+        }
+        return
+    }
+    if op == S2C_SHUTTER_OPENED {
+        let d: u32 = rd_u32(mut r, pkt)
+        if !r.failed { st.ui.vf.shutter_anim_ticks = if d > 40u32 { 40u32 } else { d } }
+        return
+    }
+    if op == S2C_LIGHTROOM_SYNC {
+        let open_now: bool = rd_bool(mut r, pkt)
+        let cr: bool = rd_bool(mut r, pkt)
+        let ll: u8 = rd_u8(mut r, pkt)
+        let dim: i32 = rd_i32(mut r, pkt); let x: i32 = rd_i32(mut r, pkt); let y: i32 = rd_i32(mut r, pkt); let z: i32 = rd_i32(mut r, pkt)
+        let facing: u8 = rd_u8(mut r, pkt)
+        let printing: bool = rd_bool(mut r, pkt)
+        let refracted: bool = rd_bool(mut r, pkt)
+        let sel: u16 = rd_u16(mut r, pkt)
+        let prog: u32 = rd_u32(mut r, pkt)
+        let pt: u32 = rd_u32(mut r, pkt)
+        let mb: u8 = rd_u8(mut r, pkt)
+        let lr: LightroomState = LightroomState.new(dim, x, y, z, facing)
+        lr.printing = printing; lr.refracted = refracted; lr.selected_frame = sel; lr.progress = prog; lr.print_time = pt
+        lr.mode = if mb == 1u8 { .Chromatic } else { .Regular }
+        let s: u64 = 0u64
+        while s < LR_SLOTS { lr.slots[s] = rd_stack(mut r, pkt); s += 1u64 }
+        let carried: StoredStack = rd_stack(mut r, pkt)
+        let inv: [StoredStack; 36] = [StoredStack.empty(); 36]
+        s = 0u64
+        while s < 36u64 { inv[s] = rd_stack(mut r, pkt); s += 1u64 }
+        let fn_: u64 = rd_u16(mut r, pkt).to_u64()
+        if fn_ > 64u64 { return }
+        let frs: Vec<Frame> = Vec.with_capacity<Frame>(fn_)
+        s = 0u64
+        while s < fn_ { frs.push(rd_frame(mut r, pkt)); s += 1u64 }
+        if r.failed { return }
+        st.ui.lr = lr; st.ui.lr_frames = move frs; st.ui.lr_light = ll; st.ui.is_creative = cr
+        st.ui.carried = carried; st.ui.inv = inv; st.ui.locked_slot = 0xFFFFu16
+        if open_now { open_client_screen(mut st.ui, SCREEN_LIGHTROOM) }
+        return
+    }
+    if op == S2C_CAMERA_ATT_SYNC {
+        let open_now: bool = rd_bool(mut r, pkt)
+        let on_stand: bool = rd_bool(mut r, pkt)
+        let locked: u16 = rd_u16(mut r, pkt)
+        let cb_raw: Vec<u8> = rd_bytes(mut r, pkt, 32_768u64)
+        let .Some(cb) = decode_camera_blob(cb_raw.view_of()) else { return }
+        let carried: StoredStack = rd_stack(mut r, pkt)
+        let inv: [StoredStack; 36] = [StoredStack.empty(); 36]
+        let s: u64 = 0u64
+        while s < 36u64 { inv[s] = rd_stack(mut r, pkt); s += 1u64 }
+        if r.failed { return }
+        st.ui.att_cam = cb.data; st.ui.att_on_stand = on_stand; st.ui.locked_slot = locked
+        st.ui.carried = carried; st.ui.inv = inv
+        if open_now { open_client_screen(mut st.ui, SCREEN_CAMERA_ATTACHMENTS) }
+        return
+    }
+    if op == S2C_SHOW_FRAMES {
+        let neg: bool = rd_bool(mut r, pkt)
+        let is_film: bool = rd_bool(mut r, pkt)
+        let n: u64 = rd_u16(mut r, pkt).to_u64()
+        if n > 64u64 { return }
+        let fs: Vec<Frame> = Vec.with_capacity<Frame>(n)
+        let ag: Vec<bool> = Vec.with_capacity<bool>(n)
+        let nm: Vec<str> = Vec.with_capacity<str>(n)
+        let i: u64 = 0u64
+        while i < n {
+            ag.push(rd_bool(mut r, pkt))
+            fs.push(rd_frame(mut r, pkt))
+            nm.push(rd_str(mut r, pkt, MAX_RENAME_BYTES))
+            i += 1u64
+        }
+        if r.failed { return }
+        st.ui.view_frames = move fs; st.ui.view_aged = move ag; st.ui.view_names = move nm
+        st.ui.view_idx = 0u64; st.ui.view_negative = neg
+        open_client_screen(mut st.ui, if is_film { SCREEN_FILM_INSPECT } else { SCREEN_PHOTOGRAPH })
+        return
+    }
+    if op == S2C_ALBUM_SYNC {
+        let open_now: bool = rd_bool(mut r, pkt)
+        let editable: bool = rd_bool(mut r, pkt)
+        let is_lec: bool = rd_bool(mut r, pkt)
+        let locked: u16 = rd_u16(mut r, pkt)
+        let title: str = rd_str(mut r, pkt, MAX_ALBUM_TITLE_BYTES)
+        let author: str = rd_str(mut r, pkt, 64u64)
+        let raw: Vec<u8> = rd_bytes(mut r, pkt, MAX_MCP1_BYTES)
+        let actual_len: u64 = rd_u8(mut r, pkt).to_u64()
+        let .Some(ad) = decode_album(raw.view_of()) else { return }
+        if editable {
+            let s: u64 = 0u64
+            while s < 36u64 { st.ui.inv[s] = rd_stack(mut r, pkt); s += 1u64 }
+        }
+        if r.failed { return }
+        let pages: Vec<AlbumPage> = ad.pages
+        if !editable && actual_len < pages.len() {
+            while pages.len() > actual_len {
+                let _old: Option<AlbumPage> = try { .Some(pages.pop()?) } catch { std.NotFound { .. } => .None }
+            }
+        }
+        st.ui.album_pages = move pages
+        st.ui.album_title = title; st.ui.album_author = author; st.ui.album_is_lectern = is_lec
+        st.ui.locked_slot = locked; st.ui.album_signing = false
+        if open_now {
+            st.ui.album_spread = 0u64
+            open_client_screen(mut st.ui, if editable { SCREEN_ALBUM } else { SCREEN_ALBUM_VIEW })
+        }
+        return
+    }
+    if op == S2C_OPEN_RENAME {
+        let nm: str = rd_str(mut r, pkt, MAX_RENAME_BYTES)
+        if !r.failed { st.ui.rename_text = nm; open_client_screen(mut st.ui, SCREEN_ITEM_RENAME) }
+        return
+    }
+    if op == S2C_WORLD_ENTITIES_SYNC {
+        let fn_: u64 = rd_u16(mut r, pkt).to_u64()
+        if fn_ > 256u64 { return }
+        let frs: Vec<PhotoFrameRecord> = Vec.with_capacity<PhotoFrameRecord>(fn_)
+        let i: u64 = 0u64
+        while i < fn_ { frs.push(rd_photo_frame(mut r, pkt)); i += 1u64 }
+        let sn: u64 = rd_u16(mut r, pkt).to_u64()
+        if sn > 256u64 { return }
+        let sts: Vec<CameraStandRecord> = Vec.with_capacity<CameraStandRecord>(sn)
+        i = 0u64
+        while i < sn { sts.push(rd_camera_stand(mut r, pkt)); i += 1u64 }
+        if r.failed { return }
+        st.client_frames = move frs
+        st.client_stands = move sts
+        st.client_has_entity_sync = true
+        return
+    }
+    if op == S2C_LOAD_LOCAL_PNG {
+        let eid: str = rd_str(mut r, pkt, MAX_EXPOSURE_ID_BYTES)
+        let rp: str = rd_str(mut r, pkt, MAX_RENAME_BYTES)
+        let fsz: u32 = rd_u32(mut r, pkt)
+        let et: ExposureType = exposure_type_from_u8(rd_u8(mut r, pkt)) ?? .Color
+        let dm: DitherMode = if rd_u8(mut r, pkt) == 1u8 { .Clean } else { .Dithered }
+        let pal: str = rd_str(mut r, pkt, 128u64)
+        let is_p: bool = rd_bool(mut r, pkt)
+        if !r.failed && st.pending_png_loads.len() < 8u64 {
+            st.pending_png_loads.push(PendingPngLoad { exposure_id: eid, rel_path: rp, frame_size: fsz, exp_type: et, dither_mode: dm, palette_id: pal, is_projection: is_p })
+        }
+        return
+    }
+    if op == S2C_SHADER_APPLY {
+        let sh: str = rd_str(mut r, pkt, 192u64)
+        if !r.failed { st.ui.shader_override = sh }
+        return
+    }
+    if op == S2C_CLEAR_CACHE {
+        st.ui.pending_clear_cache = true
+        return
+    }
+    if op == S2C_OPEN_CONFIG {
+        open_client_screen(mut st.ui, SCREEN_CONFIG)
+        return
+    }
+    if op == S2C_CLOSE_SCREEN {
+        st.ui.screen = SCREEN_NONE
+        st.ui.return_screen = SCREEN_NONE
+        st.ui.carried = StoredStack.empty()
+        let _: bool = marrow.Ui.close_local_screen()
+        return
+    }
+    if op == S2C_EXPOSURE_CHANGED {
+        let eid: str = rd_str(mut r, pkt, MAX_EXPOSURE_ID_BYTES)
+        if !r.failed { st.ui.pending_invalidate_ids.push(eid) }
+    }
+}

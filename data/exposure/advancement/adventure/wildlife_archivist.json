@@ -1,0 +1,197 @@
+{
+  "parent": "exposure:adventure/exposure",
+  "criteria": {
+    "minecraft:axolotl": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:axolotl"
+      }
+    },
+    "minecraft:bat": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:bat"
+      }
+    },
+    "minecraft:camel": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:camel"
+      }
+    },
+    "minecraft:frog": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:frog"
+      }
+    },
+    "minecraft:glow_squid": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:glow_squid"
+      }
+    },
+    "minecraft:squid": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:squid"
+      }
+    },
+    "minecraft:ocelot": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:ocelot"
+      }
+    },
+    "minecraft:parrot": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:parrot"
+      }
+    },
+    "minecraft:rabbit": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:rabbit"
+      }
+    },
+    "minecraft:sniffer": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:sniffer"
+      }
+    },
+    "minecraft:turtle": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:turtle"
+      }
+    },
+    "minecraft:bee": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:bee"
+      }
+    },
+    "minecraft:dolphin": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:dolphin"
+      }
+    },
+    "minecraft:fox": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:fox"
+      }
+    },
+    "minecraft:goat": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:goat"
+      }
+    },
+    "minecraft:llama": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:llama"
+      }
+    },
+    "minecraft:panda": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:panda"
+      }
+    },
+    "minecraft:polar_bear": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:polar_bear"
+      }
+    },
+    "minecraft:wolf": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "wildlife_minecraft:wolf"
+      }
+    }
+  },
+  "display": {
+    "frame": "challenge",
+    "hidden": false,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "minecraft:axolotl_bucket"
+    },
+    "title": {
+      "translate": "advancement.exposure.wildlife_archivist.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.wildlife_archivist.description"
+    }
+  },
+  "requirements": [
+    [
+      "minecraft:axolotl"
+    ],
+    [
+      "minecraft:bat"
+    ],
+    [
+      "minecraft:camel"
+    ],
+    [
+      "minecraft:frog"
+    ],
+    [
+      "minecraft:glow_squid"
+    ],
+    [
+      "minecraft:squid"
+    ],
+    [
+      "minecraft:ocelot"
+    ],
+    [
+      "minecraft:parrot"
+    ],
+    [
+      "minecraft:rabbit"
+    ],
+    [
+      "minecraft:sniffer"
+    ],
+    [
+      "minecraft:turtle"
+    ],
+    [
+      "minecraft:bee"
+    ],
+    [
+      "minecraft:dolphin"
+    ],
+    [
+      "minecraft:fox"
+    ],
+    [
+      "minecraft:goat"
+    ],
+    [
+      "minecraft:llama"
+    ],
+    [
+      "minecraft:panda"
+    ],
+    [
+      "minecraft:polar_bear"
+    ],
+    [
+      "minecraft:wolf"
+    ]
+  ],
+  "rewards": {
+    "experience": 150
+  },
+  "sends_telemetry_event": true
+}

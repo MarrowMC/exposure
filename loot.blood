@@ -1,0 +1,145 @@
+namespace exposure
+
+// Exact upstream chest loot-table injection for the 5 vanilla chest tables:
+// - `minecraft:chests/simple_dungeon`
+// - `minecraft:chests/abandoned_mineshaft`
+// - `minecraft:chests/stronghold_crossing`
+// - `minecraft:chests/village/village_plains_house`
+// - `minecraft:chests/shipwreck_map` (incl. both 56x56 chromatic B&W film rolls + RGB panes)
+//
+// Injected via `HOOK_LOOT_MODIFY` (`LOOT_EDIT_ADD`) with real `MCP1` `meta_id`s
+// because vanilla `26.4.1` cannot parse upstream's custom `exposure:photograph_frame`
+// and `exposure:film_frames` keys inside `minecraft:set_components`.
+
+/// One rolled Exposure chest loot drop (pure value before `MCP1` interning).
+@derive(Eq)
+pub enum RolledLoot {
+    /// Regular or aged photograph backed by a bundled texture.
+    Photo { pub aged: bool, pub texture: str }
+    /// Pre-exposed 56x56 chromatic B&W film roll (`variant` `0` or `1`).
+    ChromaticFilm { pub variant: u8 }
+    /// Plain vanilla item (e.g. red/green/blue stained glass pane).
+    Plain { pub item_hash: u64, pub count: u32 }
+}
+
+/// Advances a deterministic xorshift64* PRNG and returns a uniform `f32` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn rng_next_u64(mut state: u64) -> u64 {
+    let x: u64 = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    std.u64.wrapping_mul(x, 0x2545_F491_4F6C_DD1Du64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rng_chance(mut state: u64, p: f32) -> bool {
+    let v: f32 = (rng_next_u64(mut state) & 0x00FF_FFFFu64).to_f32() / 16777216.0f32
+    v < p
+}
+
+/// Builds one of the 2 upstream shipwreck chromatic B&W film rolls (`56x56`, 9 or 12 frames).
+pub fn build_shipwreck_chromatic_film(variant: u8) -> FilmData {
+    let fs: Vec<Frame> = Vec.with_capacity<Frame>(12u64)
+    if variant == 0u8 {
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_crates_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_crates_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_crates_b.png", .BlackAndWhite, .Blue))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_1_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_1_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_1_b.png", .BlackAndWhite, .Blue))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_2_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_2_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_2_b.png", .BlackAndWhite, .Blue))
+    } else {
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_gold_1_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_gold_1_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_gold_1_b.png", .BlackAndWhite, .Blue))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_gold_2_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_gold_2_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/cargo_gold_2_b.png", .BlackAndWhite, .Blue))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_3_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_3_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_3_b.png", .BlackAndWhite, .Blue))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_4_r.png", .BlackAndWhite, .Red))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_4_g.png", .BlackAndWhite, .Green))
+        fs.push(frame_from_texture("exposure:textures/exposure/shipwreck/chromatic/deck_sunset_4_b.png", .BlackAndWhite, .Blue))
+    }
+    FilmData {
+        exp_type: .BlackAndWhite,
+        max_frames: DEFAULT_FILM_FRAMES,
+        frame_size: 56u16,
+        style: FilmStyle.empty(),
+        palette_id: PALETTE_ID_MAP_COLORS_PLUS,
+        dither_mode: .Dithered,
+        frames: move fs,
+    }
+}
+
+/// Rolls injected Exposure loot for `table_hash` matching exact upstream probabilities and weights.
+pub fn roll_chest_loot(ids: IdTable, table_hash: u64, mut rng: u64) -> Vec<RolledLoot> {
+    let out: Vec<RolledLoot> = Vec.new<RolledLoot>()
+    if table_hash == content.id_hash_full("minecraft:chests/simple_dungeon") {
+        if rng_chance(mut rng, 0.1f32) {
+            out.push(.Photo { aged: false, texture: "exposure:textures/exposure/dungeon/skull_on_fire.png" })
+        }
+        return out
+    }
+    if table_hash == content.id_hash_full("minecraft:chests/abandoned_mineshaft") {
+        if rng_chance(mut rng, 0.2f32) {
+            let w: u64 = rng_next_u64(mut rng) % 7u64
+            if w < 3u64 {
+                out.push(.Photo { aged: false, texture: "exposure:textures/exposure/mineshaft/tunnel.png" })
+            } else if w < 6u64 {
+                out.push(.Photo { aged: false, texture: "exposure:textures/exposure/mineshaft/skeleton.png" })
+            } else {
+                out.push(.Photo { aged: false, texture: TEX_SKELETON_SMIRK })
+            }
+        }
+        return out
+    }
+    if table_hash == content.id_hash_full("minecraft:chests/stronghold_crossing") {
+        if rng_chance(mut rng, 0.3f32) {
+            let idx: u64 = (rng_next_u64(mut rng) % 4u64) + 1u64
+            out.push(.Photo { aged: true, texture: "exposure:textures/exposure/stronghold/corridor_$idx.png" })
+        }
+        return out
+    }
+    if table_hash == content.id_hash_full("minecraft:chests/village/village_plains_house") {
+        if rng_chance(mut rng, 0.15f32) {
+            let idx: u64 = (rng_next_u64(mut rng) % 2u64) + 1u64
+            out.push(.Photo { aged: true, texture: "exposure:textures/exposure/village/attack_$idx.png" })
+        }
+        if rng_chance(mut rng, 0.3f32) {
+            let idx: u64 = (rng_next_u64(mut rng) % 4u64) + 1u64
+            out.push(.Photo { aged: true, texture: "exposure:textures/exposure/village/village_$idx.png" })
+        }
+        return out
+    }
+    if table_hash == content.id_hash_full("minecraft:chests/shipwreck_map") {
+        if rng_chance(mut rng, 0.1f32) {
+            let idx: u64 = (rng_next_u64(mut rng) % 2u64) + 1u64
+            out.push(.Photo { aged: true, texture: "exposure:textures/exposure/shipwreck/ship_dock_$idx.png" })
+        }
+        if rng_chance(mut rng, 0.1f32) {
+            let idx: u64 = (rng_next_u64(mut rng) % 2u64) + 3u64
+            out.push(.Photo { aged: true, texture: "exposure:textures/exposure/shipwreck/ship_dock_$idx.png" })
+        }
+        if rng_chance(mut rng, 0.15f32) {
+            let v: u8 = (rng_next_u64(mut rng) & 1u64).to_u8()
+            out.push(.ChromaticFilm { variant: v })
+        }
+        if rng_chance(mut rng, 0.3f32) {
+            let r: u64 = 0u64
+            while r < 2u64 {
+                let p: u64 = rng_next_u64(mut rng) % 3u64
+                let h: u64 = if p == 0u64 { ids.mc_red_pane } else if p == 1u64 { ids.mc_green_pane } else { ids.mc_blue_pane }
+                out.push(.Plain { item_hash: h, count: 1u32 })
+                r += 1u64
+            }
+        }
+        return out
+    }
+    out
+}

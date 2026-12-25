@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "NBB",
+    "IGG",
+    "IKK"
+  ],
+  "key": {
+    "B": "minecraft:bone_meal",
+    "G": "minecraft:gunpowder",
+    "I": "#c:ingots/iron",
+    "K": "minecraft:dried_kelp",
+    "N": "#c:nuggets/iron"
+  },
+  "result": {
+    "id": "exposure:black_and_white_film",
+    "count": 1
+  }
+}

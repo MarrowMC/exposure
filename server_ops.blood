@@ -1,0 +1,1186 @@
+namespace exposure
+
+// Server-authoritative gameplay operations, `LiveState`, session management,
+// S2C sync builders, Lightroom ticking, camera release/flash/timer, entity
+// placement/interaction, and persistent `MCP1` shadow cache.
+
+/// Maximum squared interaction reach in blocks^2 (`8.0 * 8.0`).
+pub const MAX_REACH_SQ: f64 = 64.0f64
+/// Offhand slot index in `WorldRead.player_slot_get` / `WorldWrite.set_player_slot`.
+pub const SLOT_OFFHAND: u16 = 40u16
+/// `WorldWrite.send_player_message` system chat kind.
+pub const MSG_SYSTEM: u8 = 1u8
+/// `WorldWrite.send_player_message` actionbar overlay kind.
+pub const MSG_ACTIONBAR: u8 = 2u8
+/// Maximum in-memory cached `ExposureData` blobs on server/client.
+pub const MAX_MEM_EXPOSURES: u64 = 128u64
+
+/// Per-player server-side open screen session (session-only, never persisted).
+@derive(Copy, Eq)
+pub struct ServerSession {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Open `SCREEN_*` ID.
+    pub screen: u16
+    /// Target block dimension (for Lightroom / Lectern).
+    pub dim: i32
+    /// Target block X.
+    pub x: i32
+    /// Target block Y.
+    pub y: i32
+    /// Target block Z.
+    pub z: i32
+    /// Target player inventory slot (for in-hand Camera / Album / Rename; `0xFFFF` if none).
+    pub item_slot: u16
+    /// Target `CameraStandRecord.uid` (when `screen == SCREEN_CAMERA_ATTACHMENTS` on a stand, else `0`).
+    pub stand_uid: u64
+    /// Server-authoritative carried cursor stack (refunded on close/break/disconnect).
+    pub carried: StoredStack
+}
+
+/// Per-player active viewfinder tracking on the server (session-only).
+@derive(Copy, Eq)
+pub struct ActiveCameraRef {
+    /// Player entity ID.
+    pub player_id: u32
+    /// True if controlling a `CameraStandEntity`.
+    pub on_stand: bool
+    /// Stand UID when `on_stand`.
+    pub stand_uid: u64
+    /// Player inventory slot (`0..8` or `40`) when in-hand.
+    pub slot: u16
+    /// Camera instance ID.
+    pub camera_id: u64
+    /// Pending self-timer fire tick (`0` = inactive).
+    pub timer_end_tick: u64
+    /// Last tick a timer click sound played.
+    pub timer_last_beep: u64
+    /// Pending shutter-close tick (`0` = closed).
+    pub shutter_close_tick: u64
+}
+
+/// Complete runtime state of `exposure` (always heap-allocated behind `std.Box<LiveState>`).
+pub struct LiveState {
+    /// Precomputed canonical `xxh64` IDs.
+    pub ids: IdTable
+    /// Validated configuration.
+    pub cfg: ExposureConfig
+    /// Data-driven filter, lens, and color-palette registries.
+    pub reg: ExposureRegistries
+    /// Monotonic UID counter (camera IDs, exposure IDs, frame/stand UIDs).
+    pub next_uid: u64
+    /// Deterministic PRNG state.
+    pub rng: u64
+    /// True when server world state needs saving.
+    pub dirty: bool
+    /// Debug toggle: `/exposure debug highlight_entities_in_frame`.
+    pub debug_highlight_entities: bool
+    /// Server-authoritative placed Lightrooms.
+    pub lightrooms: Vec<LightroomState>
+    /// Active temporary `exposure:flash` blocks (8-tick lifetime).
+    pub flashes: Vec<FlashEntry>
+    /// Server-authoritative placed photograph frames.
+    pub frames: Vec<PhotoFrameRecord>
+    /// Server-authoritative placed camera stands.
+    pub stands: Vec<CameraStandRecord>
+    /// Client-mirrored photograph frames (for dedicated-server multiplayer).
+    pub client_frames: Vec<PhotoFrameRecord>
+    /// Client-mirrored camera stands (for dedicated-server multiplayer).
+    pub client_stands: Vec<CameraStandRecord>
+    /// True once client received `S2C_WORLD_ENTITIES_SYNC`.
+    pub client_has_entity_sync: bool
+    /// Recent server frame history (for `/exposure show latest` and chromatic debug).
+    pub history: Vec<FrameHistoryEntry>
+    /// Index of all persisted exposure IDs in this world.
+    pub exposure_ids: Vec<str>
+    /// In-memory cache of `ExposureData` keyed by `exposure_id` (bounded to `MAX_MEM_EXPOSURES`).
+    pub exposures: Map<str, ExposureData>
+    /// Shadow cache of exported `MCP1` bytes for items stored inside Lightrooms / Stands / sessions.
+    pub meta_shadow: Map<u32, Vec<u8>>
+    /// Active server-side open screen sessions.
+    pub sessions: Vec<ServerSession>
+    /// Active server-side player viewfinders.
+    pub active_cams: Vec<ActiveCameraRef>
+    /// Server-side expected-upload whitelist (anti-DoS: rejects unsolicited uploads).
+    pub expected_uploads: Vec<ExpectedUpload>
+    /// Server-side in-flight chunked uploads.
+    pub srv_inflight: Vec<InflightTransfer>
+    /// Client-side in-flight chunked downloads.
+    pub cli_inflight: Vec<InflightTransfer>
+    /// Per-player C2S control rate limits.
+    pub rate_main: Vec<RateBucket>
+    /// Per-player C2S data-chunk rate limits.
+    pub rate_data: Vec<RateBucket>
+    /// Pending local PNG load requests queued on client for `on_client_tick` (which has `marrow.Files`).
+    pub pending_png_loads: Vec<PendingPngLoad>
+    /// Session-only client UI state.
+    pub ui: ClientUiState
+    /// Client GPU render cache.
+    pub render: ExposureRenderCache
+    /// True when loaded frames/stands need their `MarrowPlainEntity` host anchors respawned on next server tick.
+    pub entities_need_anchor: bool
+    /// True when loaded Lightrooms need their `PortBus` endpoints registered on next server tick.
+    pub ports_need_register: bool
+    /// Last server-sent message (for `SimHost` test inspection).
+    pub last_msg: str
+}
+
+/// Client-side queued local PNG projection/load request.
+@derive(Eq)
+pub struct PendingPngLoad {
+    /// Server-authorized `exposure_id`.
+    pub exposure_id: str
+    /// Validated relative `.png` path inside `<gameDir>/config/exposure/`.
+    pub rel_path: str
+    /// Target square frame size in pixels.
+    pub frame_size: u32
+    /// Target exposure type.
+    pub exp_type: ExposureType
+    /// Dithering mode.
+    pub dither_mode: DitherMode
+    /// Palette ID.
+    pub palette_id: str
+    /// True if from `InterplanarProjector`.
+    pub is_projection: bool
+}
+
+/// Creates a fresh default `LiveState`.
+pub fn LiveState.new() -> LiveState {
+    LiveState {
+        ids: IdTable.new(),
+        cfg: ExposureConfig.default(),
+        reg: ExposureRegistries.default(),
+        next_uid: 1u64,
+        rng: 0x4558_504F_5355_5245u64,
+        dirty: false,
+        debug_highlight_entities: false,
+        lightrooms: Vec.new<LightroomState>(),
+        flashes: Vec.new<FlashEntry>(),
+        frames: Vec.new<PhotoFrameRecord>(),
+        stands: Vec.new<CameraStandRecord>(),
+        client_frames: Vec.new<PhotoFrameRecord>(),
+        client_stands: Vec.new<CameraStandRecord>(),
+        client_has_entity_sync: false,
+        history: Vec.new<FrameHistoryEntry>(),
+        exposure_ids: Vec.new<str>(),
+        exposures: Map.new<str, ExposureData>(),
+        meta_shadow: Map.new<u32, Vec<u8>>(),
+        sessions: Vec.new<ServerSession>(),
+        active_cams: Vec.new<ActiveCameraRef>(),
+        expected_uploads: Vec.new<ExpectedUpload>(),
+        srv_inflight: Vec.new<InflightTransfer>(),
+        cli_inflight: Vec.new<InflightTransfer>(),
+        rate_main: Vec.new<RateBucket>(),
+        rate_data: Vec.new<RateBucket>(),
+        pending_png_loads: Vec.new<PendingPngLoad>(),
+        ui: ClientUiState.new(),
+        render: ExposureRenderCache.new(),
+        entities_need_anchor: false,
+        ports_need_register: false,
+        last_msg: "",
+    }
+}
+
+/// Allocates the next unique 64-bit ID.
+pub fn alloc_uid(mut st: LiveState) -> u64 {
+    let id: u64 = st.next_uid
+    st.next_uid = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    st.dirty = true
+    id
+}
+
+/// Sends a chat or actionbar message to `player_id` and records `st.last_msg`.
+pub fn notify_player(mut st: LiveState, player_id: u32, actionbar: bool, msg: str) needs { marrow.WorldWrite } {
+    st.last_msg = msg.clone()
+    let kind: u8 = if actionbar { MSG_ACTIONBAR } else { MSG_SYSTEM }
+    let _: bool = marrow.WorldWrite.send_player_message(player_id, kind, msg)
+}
+
+/// Plays a registered `exposure:<path>` sound in the world.
+pub fn play_exp_sound(path: str, dim: i32, pos: marrow.Vec3d, vol: f32, pitch: f32) needs { marrow.WorldWrite } {
+    marrow.WorldWrite.play_sound(sound_hash(path), 0u64, dim, pos, vol, pitch, 0u16)
+}
+
+/// Captures `meta_id`'s exported `MCP1` bytes into `st.meta_shadow` for reload/eviction safety.
+pub fn shadow_meta(mut st: LiveState, meta_id: u32) needs { marrow.WorldRead } {
+    if meta_id == 0u32 || meta_id == META_INVALID { return }
+    if st.meta_shadow.contains(meta_id) { return }
+    let raw: Vec<u8> = export_meta_bytes(meta_id)
+    if !raw.is_empty() {
+        if st.meta_shadow.len() >= 4096u64 {
+            // Keep bounded; live stacks remain exportable via `export_meta_bytes`.
+            return
+        }
+        st.meta_shadow.insert(meta_id, move raw)
+    }
+}
+
+/// Ensures a `StoredStack`'s `meta_id` is freshly interned if we hold a shadow copy.
+pub fn ensure_live_stack(mut st: LiveState, s: StoredStack) -> StoredStack needs { marrow.WorldRead, marrow.WorldWrite } {
+    if stack_is_empty(s) || s.meta_id == 0u32 || s.meta_id == META_INVALID { return s }
+    let probe: [u8; 0] = []
+    if marrow.WorldRead.component_export(s.meta_id, mut probe) > 0i64 {
+        return s
+    }
+    let raw_opt: Option<Vec<u8>> = match st.meta_shadow.get_view(s.meta_id) {
+        .Some(v) => .Some(v.slice(0u64, v.len())),
+        .None => .None,
+    }
+    if raw_opt is .Some(raw) {
+        let nid: u32 = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+        if nid != META_INVALID {
+            st.meta_shadow.insert(nid, move raw)
+            return StoredStack { item_hash: s.item_hash, count: s.count, meta_id: nid }
+        }
+    }
+    s
+}
+
+/// Reads a player's 36-slot inventory (`0..8` hotbar, `9..35` main).
+pub fn read_player_inv(player_id: u32) -> [StoredStack; 36] needs { marrow.WorldRead } {
+    let inv: [StoredStack; 36] = [StoredStack.empty(); 36]
+    let i: u64 = 0u64
+    while i < 36u64 {
+        inv[i] = stored_from_handle(marrow.WorldRead.player_slot_get(player_id, i.to_u16()))
+        i += 1u64
+    }
+    inv
+}
+
+/// Writes changed slots of `after` (relative to `before`) back to `player_id`.
+pub fn write_player_inv_diff(mut st: LiveState, player_id: u32, before: [StoredStack; 36], after: [StoredStack; 36]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < 36u64 {
+        if before[i] != after[i] {
+            let live: StoredStack = ensure_live_stack(mut st, after[i])
+            let _: bool = marrow.WorldWrite.set_player_slot(player_id, i.to_u16(), stored_to_handle(live))
+        }
+        i += 1u64
+    }
+}
+
+/// Gives `stack` to `player_id`, dropping any overflow in-world at the player's position (never voids!).
+pub fn give_or_drop(mut st: LiveState, player_id: u32, stack: StoredStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if stack_is_empty(stack) { return }
+    let live: StoredStack = ensure_live_stack(mut st, stack)
+    let before: [StoredStack; 36] = read_player_inv(player_id)
+    let after: [StoredStack; 36] = before
+    let rem: StoredStack = inv_insert_stack(st.ids, mut after, 0xFFFFu16, live)
+    write_player_inv_diff(mut st, player_id, before, after)
+    if !stack_is_empty(rem) {
+        let dim: i32 = marrow.WorldRead.player_dim(player_id)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+        drop_stack_at(mut st, dim, marrow.Vec3d { x: pos.x, y: pos.y + 0.5f64, z: pos.z }, rem)
+    }
+}
+
+/// Drops `stack` in-world preserving `meta_id`.
+pub fn drop_stack_at(mut st: LiveState, dim: i32, pos: marrow.Vec3d, stack: StoredStack) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if stack_is_empty(stack) { return }
+    let live: StoredStack = ensure_live_stack(mut st, stack)
+    let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.1f64, z: 0.0f64 }
+    let _: bool = marrow.WorldWrite.drop_item_ex(dim, pos, vel, stored_to_handle(live), 10i32)
+}
+
+/// Returns the player inventory slot for `hand` (`0` = selected hotbar `0..8`, `1` = offhand `40`).
+pub fn hand_slot(player_id: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == 1u8 { return SLOT_OFFHAND }
+    let sel: u32 = marrow.WorldRead.player_selected_slot(player_id.to_u64())
+    if sel < 9u32 { sel.to_u16() } else { 0u16 }
+}
+
+/// Returns `true` when `player_id` is in `dim` and within `MAX_REACH_SQ` of `(x, y, z)`.
+pub fn player_in_reach(player_id: u32, dim: i32, x: f64, y: f64, z: f64) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_dim(player_id) != dim { return false }
+    let p: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    let dx: f64 = p.x - x
+    let dy: f64 = (p.y + 1.0f64) - y
+    let dz: f64 = p.z - z
+    dx * dx + dy * dy + dz * dz <= MAX_REACH_SQ
+}
+
+/// Returns `true` when `player_id` is in Creative mode (via `player_vitals` or fallback).
+pub fn player_is_creative(player_id: u32) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        return v.game_mode == 1u8
+    }
+    false
+}
+
+/// Computes effective light level (`max(block, sky)`) at `(dim, x, y, z)`.
+pub fn effective_light_at(dim: i32, x: i32, y: i32, z: i32) -> u8 needs { marrow.WorldRead } {
+    let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, x, y, z)
+    if bl > sl { bl } else { sl }
+}
+
+/// Computes Lightroom effective light level (5 neighbors around refractor when `refracted`).
+pub fn lightroom_light_level(lr: LightroomState) -> u8 needs { marrow.WorldRead } {
+    let ay: i32 = lr.y + 1i32
+    if !lr.refracted {
+        return effective_light_at(lr.dim, lr.x, ay, lr.z)
+    }
+    let best: u8 = effective_light_at(lr.dim, lr.x, ay + 1i32, lr.z)
+    let l1: u8 = effective_light_at(lr.dim, lr.x, ay, lr.z - 1i32)
+    let l2: u8 = effective_light_at(lr.dim, lr.x + 1i32, ay, lr.z)
+    let l3: u8 = effective_light_at(lr.dim, lr.x, ay, lr.z + 1i32)
+    let l4: u8 = effective_light_at(lr.dim, lr.x - 1i32, ay, lr.z)
+    if l1 > best { best = l1 }
+    if l2 > best { best = l2 }
+    if l3 > best { best = l3 }
+    if l4 > best { best = l4 }
+    best
+}
+
+/// Returns `true` when the block directly above `(dim, x, y, z)` is a chromatic refractor (`minecraft:tinted_glass`).
+pub fn is_refractor_above(st: LiveState, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    let sid: u32 = marrow.WorldRead.get_block(dim, x, y + 1i32, z)
+    if sid == 0u32 { return false }
+    let ih: u64 = marrow.WorldRead.block_to_item(sid)
+    ih == st.ids.mc_tinted_glass
+}
+
+/// Finds a `LightroomState` index at `(dim, x, y, z)`.
+@budget(max_heap_allocs: 0)
+pub fn find_lightroom(st: LiveState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.lightrooms.len() {
+        let lr: LightroomState = st.lightrooms[i]
+        if lr.dim == dim && lr.x == x && lr.y == y && lr.z == z { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Syncs a `LightroomState`'s `facing`/`printing`/`refracted` blockstate and comparator output to the world.
+pub fn sync_lightroom_world(st: LiveState, lr: LightroomState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let sname: str = lightroom_state_name(lr.facing, lr.printing, lr.refracted)
+    if marrow.WorldRead.block_state_id(sname) is .Some(sid) {
+        if marrow.WorldRead.get_block(lr.dim, lr.x, lr.y, lr.z) != sid {
+            marrow.WorldWrite.set_block(lr.dim, lr.x, lr.y, lr.z, sid)
+        }
+    }
+    let sc: u32 = if lr.slots[LR_RESULT].item_hash == st.ids.stacked_photographs {
+        read_stacked_data(lr.slots[LR_RESULT].meta_id).items.len().to_u32()
+    } else { 0u32 }
+    let comp: u8 = lightroom_comparator(st.ids, lr.slots[LR_RESULT], sc, st.cfg.stacked_photographs_size)
+    marrow.WorldWrite.comparator_set(lr.dim, lr.x, lr.y, lr.z, comp)
+}
+
+/// Registers a Lightroom's dynamic `PortBus` item endpoint (for hoppers & cross-mod pipes).
+pub fn register_lightroom_port(lr: LightroomState) needs { marrow.WorldWrite } {
+    if marrow.WorldWrite.port_register(lr.dim, lr.x, lr.y, lr.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 448i64) {
+        let _: bool = marrow.WorldWrite.port_set_flags(lr.dim, lr.x, lr.y, lr.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_FLAG_DYNAMIC)
+    }
+}
+
+/// Reads the horizontal `FACING_*` from a live `exposure:lightroom` block state ID.
+pub fn read_facing_from_state(state_id: u32) -> u8 needs { marrow.WorldRead } {
+    if state_id == 0u32 { return FACING_NORTH }
+    let nbuf: [u8; 128] = [0u8; 128]
+    let nn: i64 = marrow.WorldRead.block_state_name(state_id, mut nbuf)
+    if nn > 0i64 && nn <= 128i64 {
+        let ns: str = try { std.text.from_utf8_slice(nbuf[0u64..nn.to_u64()])? } catch { std.Malformed { .. } => "" }
+        if ns.contains("facing=south") { return FACING_SOUTH }
+        if ns.contains("facing=west") { return FACING_WEST }
+        if ns.contains("facing=east") { return FACING_EAST }
+        if ns.contains("facing=north") { return FACING_NORTH }
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let n: i32 = marrow.WorldRead.block_state_prop(state_id, "facing", mut buf)
+    if n > 0i32 && n <= 16i32 {
+        let s: str = try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { std.Malformed { .. } => "" }
+        if s == "south" { return FACING_SOUTH }
+        if s == "west" { return FACING_WEST }
+        if s == "east" { return FACING_EAST }
+    }
+    FACING_NORTH
+}
+
+/// Stores an `ExposureData` in memory and persists its RLE blob via `Save.save_blob`.
+pub fn store_exposure(mut st: LiveState, id: str, data: ExposureData) -> bool needs { marrow.Save } {
+    if !is_safe_exposure_id(id) { return false }
+    let .Some(blob) = encode_exposure_data(data) else { return false }
+    let ok: bool = marrow.Save.save_blob(save_key_for_exposure(id), blob.view_of())
+    if !st.exposure_ids.contains(id) && st.exposure_ids.len() < MAX_EXPOSURE_INDEX {
+        st.exposure_ids.push(id.clone())
+    }
+    if st.exposures.len() >= MAX_MEM_EXPOSURES {
+        let keys: [str] = st.exposures.keys_view()
+        if !keys.is_empty() {
+            let evict: str = keys[0u64].clone()
+            let _old: Option<ExposureData> = st.exposures.remove(evict)
+        }
+    }
+    st.exposures.insert(id.clone(), exposure_data_clone(data))
+    st.dirty = true
+    marrow.Save.mark_dirty()
+    ok
+}
+
+/// Loads an `ExposureData` from memory or lazily from `Save.load_blob`.
+pub fn get_or_load_exposure(mut st: LiveState, id: str) -> Option<ExposureData> needs { marrow.Save } {
+    if !is_safe_exposure_id(id) { return .None }
+    if st.exposures.get_view(id) is .Some(ed) {
+        return .Some(exposure_data_clone(ed))
+    }
+    let key: u64 = save_key_for_exposure(id)
+    let probe: [u8; 0] = []
+    let need: i64 = marrow.Save.load_blob(key, mut probe)
+    if need <= 0i64 || need.to_u64() > MAX_TRANSFER_BYTES { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != need { return .None }
+    let .Some(ed) = decode_exposure_data(buf.view_of()) else { return .None }
+    if st.exposures.len() < MAX_MEM_EXPOSURES {
+        st.exposures.insert(id.clone(), exposure_data_clone(ed))
+    }
+    .Some(ed)
+}
+
+/// Records a frame in the bounded server history.
+pub fn push_frame_history(mut st: LiveState, player_id: u32, frame: Frame) needs { marrow.WorldRead } {
+    let (uhi, ulo): (u64, u64) = marrow.WorldRead.player_uuid(player_id) ?? (0u64, 0u64)
+    let pname: str = marrow.WorldRead.player_name(player_id)
+    if st.history.len() >= MAX_FRAME_HISTORY {
+        let _old: Option<FrameHistoryEntry> = try { .Some(st.history.swap_remove(0u64)?) } catch { std.NotFound { .. } => .None }
+    }
+    st.history.push(FrameHistoryEntry { uuid_hi: uhi, uuid_lo: ulo, player_name: pname, frame: frame_clone(frame) })
+    st.dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// S2C sync helpers
+// ---------------------------------------------------------------------------
+
+/// Sends a raw packet to `player_id` on `exposure:main`.
+pub fn send_s2c(player_id: u32, pkt: [u8]) needs { marrow.Net } {
+    if player_id == 0u32 { return }
+    let _: bool = marrow.Net.send_player(player_id, net_chan_main(), pkt)
+}
+
+/// Broadcasts `S2C_WORLD_ENTITIES_SYNC` (frames + stands) to one player (`0` = all online players).
+pub fn sync_world_entities(st: LiveState, target_player: u32) needs { marrow.WorldRead, marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + st.frames.len() * 128u64 + st.stands.len() * 64u64)
+    b.push_byte(S2C_WORLD_ENTITIES_SYNC)
+    let fn_: u64 = if st.frames.len() > 256u64 { 256u64 } else { st.frames.len() }
+    b.push_u16_le(fn_.to_u16())
+    let i: u64 = 0u64
+    while i < fn_ {
+        wr_photo_frame(mut b, st.frames[i])
+        i += 1u64
+    }
+    let sn: u64 = if st.stands.len() > 256u64 { 256u64 } else { st.stands.len() }
+    b.push_u16_le(sn.to_u16())
+    i = 0u64
+    while i < sn {
+        wr_camera_stand(mut b, st.stands[i])
+        i += 1u64
+    }
+    let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    if pkt.len() > 60_000u64 { return }
+    if target_player != 0u32 {
+        send_s2c(target_player, pkt.view_of())
+        return
+    }
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let k: u64 = 0u64
+    while k < n.to_u64() && k < 128u64 {
+        send_s2c(pids[k], pkt.view_of())
+        k += 1u64
+    }
+}
+
+/// Sends `S2C_VIEWFINDER_SYNC` to `player_id`.
+pub fn send_viewfinder_sync(st: LiveState, player_id: u32, active: bool, on_stand: bool, stand_uid: u64, cam: CameraData, timer_rem: u32) needs { marrow.WorldRead, marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_byte(S2C_VIEWFINDER_SYNC)
+    wr_bool(mut b, active)
+    if active {
+        wr_bool(mut b, on_stand)
+        b.push_u64_le(stand_uid)
+        let empty_blobs: [Vec<u8>; 0] = []
+        let cb: Vec<u8> = encode_camera_blob(cam, empty_blobs)
+        wr_bytes(mut b, cb.view_of())
+        let fs: StoredStack = cam.attachments[ATT_FILM]
+        let has_f: bool = !stack_is_empty(fs)
+        wr_bool(mut b, has_f)
+        if has_f {
+            let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+            b.push_u16_le(fd.frames.len().to_u16())
+            b.push_u16_le(fd.max_frames)
+            wr_bool(mut b, fd.exp_type == .Color)
+        }
+        let flt: StoredStack = cam.attachments[ATT_FILTER]
+        let bsod: str = if flt.item_hash == st.ids.broken_projector {
+            let pd: ProjectorData = read_projector_data(flt.meta_id)
+            if pd.error_code.is_empty() { "ERR_BROKEN" } else { pd.error_code }
+        } else { "" }
+        wr_str(mut b, bsod, 64u64)
+        let fr: FocalRange = find_lens_range(st.reg, cam.attachments[ATT_LENS].item_hash)
+            ?? FocalRange { min_mm: st.cfg.default_focal_min, max_mm: st.cfg.default_focal_max }
+        b.push_u16_le(fr.min_mm)
+        b.push_u16_le(fr.max_mm)
+        b.push_u32_le(timer_rem)
+    }
+    let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    send_s2c(player_id, pkt.view_of())
+}
+
+/// Sends `S2C_LIGHTROOM_SYNC` to `player_id` (opens screen if `open_now`).
+pub fn send_lightroom_sync(st: LiveState, player_id: u32, lr: LightroomState, carried: StoredStack, open_now: bool) needs { marrow.WorldRead, marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(S2C_LIGHTROOM_SYNC)
+    wr_bool(mut b, open_now)
+    wr_bool(mut b, player_is_creative(player_id))
+    b.push_byte(lightroom_light_level(lr))
+    wr_i32(mut b, lr.dim); wr_i32(mut b, lr.x); wr_i32(mut b, lr.y); wr_i32(mut b, lr.z)
+    b.push_byte(lr.facing)
+    wr_bool(mut b, lr.printing)
+    wr_bool(mut b, lr.refracted)
+    b.push_u16_le(lr.selected_frame)
+    b.push_u32_le(lr.progress)
+    b.push_u32_le(lr.print_time)
+    b.push_byte(match lr.mode { .Regular => 0u8, .Chromatic => 1u8 })
+    let s: u64 = 0u64
+    while s < LR_SLOTS { wr_stack(mut b, lr.slots[s]); s += 1u64 }
+    wr_stack(mut b, carried)
+    let inv: [StoredStack; 36] = read_player_inv(player_id)
+    s = 0u64
+    while s < 36u64 { wr_stack(mut b, inv[s]); s += 1u64 }
+    // Attach decoded film frames for preview.
+    let fs: StoredStack = lr.slots[LR_FILM]
+    if is_developed_film(st.ids, fs.item_hash) {
+        let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+        let n: u64 = if fd.frames.len() > 64u64 { 64u64 } else { fd.frames.len() }
+        b.push_u16_le(n.to_u16())
+        let i: u64 = 0u64
+        while i < n { wr_frame(mut b, fd.frames[i]); i += 1u64 }
+    } else {
+        b.push_u16_le(0u16)
+    }
+    let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    send_s2c(player_id, pkt.view_of())
+}
+
+/// Sends `S2C_CAMERA_ATT_SYNC` to `player_id`.
+pub fn send_camera_att_sync(player_id: u32, cam: CameraData, on_stand: bool, locked_slot: u16, carried: StoredStack, open_now: bool) needs { marrow.WorldRead, marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(S2C_CAMERA_ATT_SYNC)
+    wr_bool(mut b, open_now)
+    wr_bool(mut b, on_stand)
+    b.push_u16_le(locked_slot)
+    let empty_blobs: [Vec<u8>; 0] = []
+    let cb: Vec<u8> = encode_camera_blob(cam, empty_blobs)
+    wr_bytes(mut b, cb.view_of())
+    wr_stack(mut b, carried)
+    let inv: [StoredStack; 36] = read_player_inv(player_id)
+    let s: u64 = 0u64
+    while s < 36u64 { wr_stack(mut b, inv[s]); s += 1u64 }
+    let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    send_s2c(player_id, pkt.view_of())
+}
+
+/// Sends `S2C_SHOW_FRAMES` to open `PhotographScreen` or `FilmFrameInspectScreen`.
+pub fn send_show_frames(player_id: u32, entries: [StackedPhotoEntry], negative: bool, is_film: bool) needs { marrow.Net } {
+    let n: u64 = if entries.len() > 64u64 { 64u64 } else { entries.len() }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + n * 128u64)
+    b.push_byte(S2C_SHOW_FRAMES)
+    wr_bool(mut b, negative)
+    wr_bool(mut b, is_film)
+    b.push_u16_le(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        wr_bool(mut b, entries[i].aged)
+        wr_frame(mut b, entries[i].photo.frame)
+        wr_str(mut b, entries[i].custom_name, MAX_RENAME_BYTES)
+        i += 1u64
+    }
+    let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    send_s2c(player_id, pkt.view_of())
+}
+
+/// Sends `S2C_ALBUM_SYNC` (editable or signed/lectern).
+pub fn send_album_sync(player_id: u32, editable: bool, is_lectern: bool, locked_slot: u16, title: str, author: str, pages: [AlbumPage], open_now: bool) needs { marrow.WorldRead, marrow.Net } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte(S2C_ALBUM_SYNC)
+    wr_bool(mut b, open_now)
+    wr_bool(mut b, editable)
+    wr_bool(mut b, is_lectern)
+    b.push_u16_le(locked_slot)
+    wr_str(mut b, title, MAX_ALBUM_TITLE_BYTES)
+    wr_str(mut b, author, 64u64)
+    let ad: AlbumData = AlbumData { pages: Vec.with_capacity<AlbumPage>(pages.len()) }
+    let i: u64 = 0u64
+    while i < pages.len() && i < MAX_ALBUM_PAGES {
+        ad.pages.push(album_page_clone(pages[i]))
+        i += 1u64
+    }
+    let enc: Vec<u8> = encode_album(ad)
+    wr_bytes(mut b, enc.view_of())
+    b.push_byte(pages.len().to_u8())
+    if editable {
+        let inv: [StoredStack; 36] = read_player_inv(player_id)
+        let s: u64 = 0u64
+        while s < 36u64 { wr_stack(mut b, inv[s]); s += 1u64 }
+    }
+    let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    send_s2c(player_id, pkt.view_of())
+}
+
+/// Sends a chunked `ExposureData` blob to `player_id` on `exposure:data`.
+pub fn send_exposure_to_player(player_id: u32, id: str, data: ExposureData) needs { marrow.Net } {
+    let .Some(blob) = encode_exposure_data(data) else { return }
+    let .Some(chunks) = encode_exposure_chunks(id, blob.view_of()) else { return }
+    let ch: u64 = net_chan_data()
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let _: bool = marrow.Net.send_player(player_id, ch, chunks[i].view_of())
+        i += 1u64
+    }
+}
+
+/// Closes any open `ServerSession` for `player_id`, refunding any carried cursor stack safely.
+pub fn close_server_session(mut st: LiveState, player_id: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        if st.sessions[i].player_id == player_id {
+            let sess: ServerSession = try { st.sessions.swap_remove(i)? } catch { std.NotFound { .. } => return }
+            if !stack_is_empty(sess.carried) {
+                give_or_drop(mut st, player_id, sess.carried)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Finds `player_id`'s open `ServerSession` index.
+@budget(max_heap_allocs: 0)
+pub fn find_session(st: LiveState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        if st.sessions[i].player_id == player_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds `player_id`'s `ActiveCameraRef` index.
+@budget(max_heap_allocs: 0)
+pub fn find_active_cam(st: LiveState, player_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.active_cams.len() {
+        if st.active_cams[i].player_id == player_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Deactivates `player_id`'s active camera viewfinder (in-hand or on-stand).
+pub fn deactivate_camera(mut st: LiveState, player_id: u32, play_sfx: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(ai_) = find_active_cam(st, player_id) else { return }
+    let ac: ActiveCameraRef = try { st.active_cams.swap_remove(ai_)? } catch { std.NotFound { .. } => return }
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    if ac.on_stand {
+        let i: u64 = 0u64
+        while i < st.stands.len() {
+            if st.stands[i].uid == ac.stand_uid {
+                if st.stands[i].operator_id == player_id { st.stands[i].operator_id = 0u32 }
+                if !stack_is_empty(st.stands[i].camera) {
+                    let cd: CameraData = read_camera_data_hydrated(st.stands[i].camera.meta_id)
+                    cd.active = false
+                    let nmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, st.stands[i].camera.meta_id, cd)
+                    st.stands[i].camera.meta_id = nmid
+                    shadow_meta(mut st, nmid)
+                }
+                if play_sfx {
+                    play_exp_sound(SND_VIEWFINDER_CLOSE, st.stands[i].dim, marrow.Vec3d { x: st.stands[i].x, y: st.stands[i].y + 1.4f64, z: st.stands[i].z }, 0.8f32, 1.0f32)
+                }
+                break
+            }
+            i += 1u64
+        }
+    } else {
+        let cur: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(player_id, ac.slot))
+        if cur.item_hash == st.ids.camera {
+            let cd: CameraData = read_camera_data_hydrated(cur.meta_id)
+            cd.active = false
+            cd.timer_start_tick = 0u64
+            cd.timer_end_tick = 0u64
+            let nmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, cur.meta_id, cd)
+            let _: bool = marrow.WorldWrite.set_player_slot(player_id, ac.slot, stored_to_handle(StoredStack { item_hash: cur.item_hash, count: 1u32, meta_id: nmid }))
+        }
+        if play_sfx {
+            play_exp_sound(SND_VIEWFINDER_CLOSE, dim, pos, 0.8f32, 1.0f32)
+        }
+    }
+    send_viewfinder_sync(st, player_id, false, false, 0u64, CameraData.default(), 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Lightroom printing execution & tick
+// ---------------------------------------------------------------------------
+
+/// Completes one print on `st.lightrooms[idx]` (consumes ingredients unless `creative_free`).
+pub fn finish_lightroom_print(mut st: LiveState, idx: u64, creative_free: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    if idx >= st.lightrooms.len() { return }
+    let lr: LightroomState = st.lightrooms[idx]
+    let fs: StoredStack = lr.slots[LR_FILM]
+    if !is_developed_film(st.ids, fs.item_hash) { return }
+    let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+    let sel: u64 = lr.selected_frame.to_u64()
+    if sel >= fd.frames.len() { return }
+    let frame: Frame = frame_clone(fd.frames[sel])
+    let paper: StoredStack = lr.slots[LR_PAPER]
+    let chrom_layers: u64 = if paper.item_hash == st.ids.chromatic_sheet {
+        read_chromatic_data(paper.meta_id).layers.len()
+    } else { 0u64 }
+    let proc: PrintingProcess = lightroom_process(lr, frame.exp_type, chrom_layers)
+    let res_sc: u32 = if lr.slots[LR_RESULT].item_hash == st.ids.stacked_photographs {
+        read_stacked_data(lr.slots[LR_RESULT].meta_id).items.len().to_u32()
+    } else { 0u32 }
+    if !lightroom_can_output(st.ids, lr, proc, res_sc, st.cfg.stacked_photographs_size) { return }
+    if !creative_free && !lightroom_can_print(st.ids, st.cfg, lr, true, frame.exp_type, chrom_layers, res_sc, lightroom_light_level(lr)) {
+        return
+    }
+
+    if process_is_chromatic(proc) {
+        let cd: ChromaticSheetData = if paper.item_hash == st.ids.chromatic_sheet {
+            read_chromatic_data(paper.meta_id)
+        } else {
+            ChromaticSheetData { layers: Vec.new<Frame>() }
+        }
+        cd.layers.push(frame_clone(frame))
+        let mid: u32 = write_chromatic_meta(0u32, cd)
+        shadow_meta(mut st, mid)
+        lr.slots[LR_RESULT] = StoredStack { item_hash: st.ids.chromatic_sheet, count: 1u32, meta_id: mid }
+    } else {
+        let pd: PhotographData = PhotographData { frame: frame_clone(frame), exp_type: frame.exp_type, generation: 0u8 }
+        let cur_res: StoredStack = lr.slots[LR_RESULT]
+        if stack_is_empty(cur_res) {
+            let mid: u32 = write_photo_meta(0u32, pd, "")
+            shadow_meta(mut st, mid)
+            lr.slots[LR_RESULT] = StoredStack { item_hash: st.ids.photograph, count: 1u32, meta_id: mid }
+        } else if is_photograph(st.ids, cur_res.item_hash) {
+            let old_pd: PhotographData = read_photo_data(cur_res.meta_id)
+            let old_nm: str = read_custom_name(cur_res.item_hash, cur_res.meta_id)
+            let items: Vec<StackedPhotoEntry> = Vec.with_capacity<StackedPhotoEntry>(2u64)
+            items.push(StackedPhotoEntry { aged: cur_res.item_hash == st.ids.aged_photograph, photo: old_pd, custom_name: old_nm })
+            items.push(StackedPhotoEntry { aged: false, photo: pd, custom_name: "" })
+            let mid: u32 = write_stacked_meta(0u32, StackedPhotosData { items: move items })
+            shadow_meta(mut st, mid)
+            lr.slots[LR_RESULT] = StoredStack { item_hash: st.ids.stacked_photographs, count: 1u32, meta_id: mid }
+        } else if cur_res.item_hash == st.ids.stacked_photographs {
+            let sd: StackedPhotosData = read_stacked_data(cur_res.meta_id)
+            sd.items.push(StackedPhotoEntry { aged: false, photo: pd, custom_name: "" })
+            let mid: u32 = write_stacked_meta(0u32, sd)
+            shadow_meta(mut st, mid)
+            lr.slots[LR_RESULT] = StoredStack { item_hash: st.ids.stacked_photographs, count: 1u32, meta_id: mid }
+        }
+        // Fire `exposure:frame_printed` advancement trigger!
+        if lr.last_player_id != 0u32 {
+            let th: u64 = content.id_hash(EXP_NS, TRIG_FRAME_PRINTED)
+            let _: bool = marrow.WorldWrite.trigger_criterion(lr.last_player_id, th, st.ids.photograph, lr.slots[LR_RESULT].meta_id, "any")
+            if (frame.flags & FRAME_FLAG_CHROMATIC) != 0u16 {
+                let _: bool = marrow.WorldWrite.trigger_criterion(lr.last_player_id, th, st.ids.photograph, lr.slots[LR_RESULT].meta_id, "chromatic")
+            }
+        }
+    }
+
+    if !creative_free {
+        lightroom_consume_ingredients(mut lr, proc)
+        lr.stored_xp += process_xp(proc, st.cfg)
+    }
+
+    // Auto-advance & eject film on redstone-triggered print (matches upstream `LightroomBlockEntity`).
+    if lr.advance_frame {
+        if sel + 1u64 < fd.frames.len() {
+            lr.selected_frame = (sel + 1u64).to_u16()
+        } else {
+            let (nx, nz): (i32, i32) = if lr.facing == FACING_SOUTH { (0i32, 1i32) }
+                else if lr.facing == FACING_WEST { (-1i32, 0i32) }
+                else if lr.facing == FACING_EAST { (1i32, 0i32) }
+                else { (0i32, -1i32) }
+            if marrow.WorldRead.get_block(lr.dim, lr.x + nx, lr.y, lr.z + nz) == 0u32 {
+                let film_out: StoredStack = lr.slots[LR_FILM]
+                lr.slots[LR_FILM] = StoredStack.empty()
+                lr.selected_frame = 0u16
+                let ep: marrow.Vec3d = marrow.Vec3d {
+                    x: lr.x.to_f64() + 0.5f64 + nx.to_f64() * 0.75f64,
+                    y: lr.y.to_f64() + 0.5f64,
+                    z: lr.z.to_f64() + 0.5f64 + nz.to_f64() * 0.75f64,
+                }
+                drop_stack_at(mut st, lr.dim, ep, film_out)
+            }
+        }
+    }
+
+    lr.printing = false
+    lr.progress = 0u32
+    lr.print_time = 0u32
+    lr.advance_frame = false
+    st.lightrooms[idx] = lr
+    st.dirty = true
+    marrow.Save.mark_dirty()
+    sync_lightroom_world(st, lr)
+    sync_lightroom_viewers(st, lr)
+}
+
+/// Starts printing on `st.lightrooms[idx]` if `lightroom_can_print` passes.
+pub fn start_lightroom_print(mut st: LiveState, idx: u64, advance: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if idx >= st.lightrooms.len() { return false }
+    let lr: LightroomState = st.lightrooms[idx]
+    if lr.printing { return false }
+    let fs: StoredStack = lr.slots[LR_FILM]
+    if !is_developed_film(st.ids, fs.item_hash) { return false }
+    let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+    let sel: u64 = lr.selected_frame.to_u64()
+    if sel >= fd.frames.len() { return false }
+    let ft: ExposureType = fd.frames[sel].exp_type
+    let cl: u64 = if lr.slots[LR_PAPER].item_hash == st.ids.chromatic_sheet {
+        read_chromatic_data(lr.slots[LR_PAPER].meta_id).layers.len()
+    } else { 0u64 }
+    let rsc: u32 = if lr.slots[LR_RESULT].item_hash == st.ids.stacked_photographs {
+        read_stacked_data(lr.slots[LR_RESULT].meta_id).items.len().to_u32()
+    } else { 0u32 }
+    if !lightroom_can_print(st.ids, st.cfg, lr, true, ft, cl, rsc, lightroom_light_level(lr)) {
+        return false
+    }
+    let proc: PrintingProcess = lightroom_process(lr, ft, cl)
+    lr.print_time = process_print_time(proc, st.cfg, lr.refracted)
+    lr.progress = 0u32
+    lr.printing = true
+    lr.advance_frame = advance
+    st.lightrooms[idx] = lr
+    st.dirty = true
+    play_exp_sound(SND_LIGHTROOM_PRINT, lr.dim, marrow.Vec3d { x: lr.x.to_f64() + 0.5f64, y: lr.y.to_f64() + 0.5f64, z: lr.z.to_f64() + 0.5f64 }, 1.0f32, 1.0f32)
+    sync_lightroom_world(st, lr)
+    sync_lightroom_viewers(st, lr)
+    true
+}
+
+/// Pushes `S2C_LIGHTROOM_SYNC` to every player currently viewing `lr`.
+pub fn sync_lightroom_viewers(st: LiveState, lr: LightroomState) needs { marrow.WorldRead, marrow.Net } {
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        let s: ServerSession = st.sessions[i]
+        if s.screen == SCREEN_LIGHTROOM && s.dim == lr.dim && s.x == lr.x && s.y == lr.y && s.z == lr.z {
+            send_lightroom_sync(st, s.player_id, lr, s.carried, false)
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camera flash & shutter release
+// ---------------------------------------------------------------------------
+
+/// Places a temporary 8-tick `exposure:flash` light-15 block near `pos` if an air/water spot is free.
+pub fn fire_flash(mut st: LiveState, player_id: u32, dim: i32, pos: marrow.Vec3d, tick: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bx: i32 = std.f64.floor(pos.x).to_i32()
+    let by: i32 = std.f64.floor(pos.y + 1.2f64).to_i32()
+    let bz: i32 = std.f64.floor(pos.z).to_i32()
+    let cur: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+    let water_sid: u32 = marrow.WorldRead.block_state_id("minecraft:water[level=0]") ?? 0xFFFF_FFFFu32
+    let is_water: bool = cur != 0u32 && cur == water_sid
+    if cur == 0u32 || is_water {
+        let fname: str = if is_water { "exposure:flash[waterlogged=true]" } else { "exposure:flash[waterlogged=false]" }
+        if marrow.WorldRead.block_state_id(fname) is .Some(fsid) {
+            marrow.WorldWrite.set_block(dim, bx, by, bz, fsid)
+            st.flashes.push(FlashEntry { dim: dim, x: bx, y: by, z: bz, expire_tick: tick + FLASH_LIFETIME_TICKS, waterlogged: is_water })
+            st.dirty = true
+        }
+    }
+    play_exp_sound(SND_FLASH, dim, pos, 1.0f32, 1.0f32)
+    let _: bool = marrow.WorldWrite.spawn_particle(dim, content.id_hash_full("minecraft:flash"), marrow.Vec3d { x: pos.x, y: pos.y + 1.4f64, z: pos.z }, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }, 0.0f32, 1u32, 0u64, 0u32)
+    if player_id != 0u32 {
+        let _: bool = marrow.WorldWrite.player_award_stat(player_id, marrow.STAT_CUSTOM, content.id_hash(EXP_NS, STAT_FLASHES_TRIGGERED), 1i32)
+    }
+    true
+}
+
+/// Executes an immediate camera shutter release for `player_id` (in-hand `slot`).
+/// - Fires shutter open/close SFX, flash (if `ON` or `AUTO` with light `< 8`), film-advance SFX, stats, and advancements.
+/// - If a named `InterplanarProjector` is mounted, triggers a **real** local PNG projection via `Files.read`!
+/// - For live world-scene photography, fails closed with an honest `GAP-EXP-01` notice (no fake screenshot pixels!).
+pub fn execute_camera_release(mut st: LiveState, player_id: u32, slot: u16, tick: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let cur: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(player_id, slot))
+    if cur.item_hash != st.ids.camera { return }
+    let cd: CameraData = read_camera_data_hydrated(cur.meta_id)
+    let dim: i32 = marrow.WorldRead.player_dim(player_id)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+
+    let fs: StoredStack = cd.attachments[ATT_FILM]
+    if stack_is_empty(fs) {
+        play_exp_sound(SND_CAMERA_RELEASE_CLICK, dim, pos, 0.8f32, 1.0f32)
+        notify_player(mut st, player_id, true, "No film loaded (Sneak+RMB to attach film)")
+        return
+    }
+    let fd: FilmData = read_film_data(st.ids, fs.item_hash, fs.meta_id, st.cfg.default_frame_size)
+    if fd.frames.len() >= fd.max_frames.to_u64() {
+        play_exp_sound(SND_CAMERA_RELEASE_CLICK, dim, pos, 0.8f32, 0.9f32)
+        notify_player(mut st, player_id, true, "Film roll is full (${fd.frames.len()}/${fd.max_frames})")
+        return
+    }
+
+    // Check Interplanar Projector filter!
+    let flt: StoredStack = cd.attachments[ATT_FILTER]
+    if flt.item_hash == st.ids.broken_projector {
+        play_exp_sound(SND_BSOD, dim, pos, 0.8f32, 1.0f32)
+        notify_player(mut st, player_id, true, "Interplanar Projector is broken! Repair with Eye of Ender.")
+        return
+    }
+    if flt.item_hash == st.ids.projector && st.cfg.projecting_enabled {
+        let pname: str = read_custom_name(flt.item_hash, flt.meta_id).trim()
+        if !pname.is_empty() {
+            let pd: ProjectorData = read_projector_data(flt.meta_id)
+            if looks_like_url(pname) || !is_safe_relative_png_path(pname) {
+                // Break projector into `broken_interplanar_projector` with error code (matches upstream!).
+                let code: str = if looks_like_url(pname) { "URL_DISABLED" } else { "PATH_INVALID" }
+                let bmid: u32 = write_projector_meta(flt.meta_id, ProjectorData { mode: pd.mode, error_code: code })
+                cd.attachments[ATT_FILTER] = StoredStack { item_hash: st.ids.broken_projector, count: 1u32, meta_id: bmid }
+                let cmid: u32 = write_camera_meta(st.ids, st.reg, st.cfg, cur.meta_id, cd)
+                let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot, stored_to_handle(StoredStack { item_hash: cur.item_hash, count: 1u32, meta_id: cmid }))
+                play_exp_sound(SND_BSOD, dim, pos, 0.9f32, 1.0f32)
+                send_viewfinder_sync(st, player_id, cd.active, false, 0u64, cd, 0u32)
+                return
+            }
+            let uid: u64 = alloc_uid(mut st)
+            let eid: str = "proj_${player_id}_$uid"
+            st.expected_uploads.push(ExpectedUpload {
+                player_id: player_id,
+                exposure_id: eid.clone(),
+                exp_type: fd.exp_type,
+                is_projection: true,
+                give_photograph: false,
+                camera_slot: slot,
+                expire_tick: tick + st.cfg.projecting_timeout_ticks.to_u64(),
+            })
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+            b.push_byte(S2C_LOAD_LOCAL_PNG)
+            wr_str(mut b, eid, MAX_EXPOSURE_ID_BYTES)
+            wr_str(mut b, pname, MAX_RENAME_BYTES)
+            b.push_u32_le(fd.frame_size.to_u32())
+            b.push_byte(exposure_type_to_u8(fd.exp_type))
+            b.push_byte(match pd.mode { .Dithered => 0u8, .Clean => 1u8 })
+            wr_str(mut b, fd.palette_id, 128u64)
+            wr_bool(mut b, true)
+            let pkt: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+            send_s2c(player_id, pkt.view_of())
+            play_exp_sound(SND_INTERPLANAR_PROJECT, dim, pos, 0.9f32, 1.0f32)
+            let _: bool = marrow.WorldWrite.player_set_item_cooldown(player_id, st.ids.camera, 20i32)
+            return
+        }
+    }
+
+    // Standard shutter mechanics: flash + shutter SFX + shutter animation + cooldown.
+    let bx: i32 = std.f64.floor(pos.x).to_i32()
+    let by: i32 = std.f64.floor(pos.y + 1.0f64).to_i32()
+    let bz: i32 = std.f64.floor(pos.z).to_i32()
+    let ll: u8 = effective_light_at(dim, bx, by, bz)
+    let want_flash: bool = !stack_is_empty(cd.attachments[ATT_FLASH]) && match cd.flash_mode {
+        .Off => false,
+        .On => true,
+        .Auto => ll < 8u8,
+    }
+    if want_flash {
+        let _: bool = fire_flash(mut st, player_id, dim, pos, tick)
+    }
+    let dur: u64 = shutter_duration_ticks(cd.shutter_idx)
+    play_exp_sound(SND_SHUTTER_OPEN, dim, pos, 1.0f32, 1.0f32)
+    if shutter_should_tick(cd.shutter_idx) {
+        play_exp_sound(SND_SHUTTER_TICKING, dim, pos, 0.9f32, 1.0f32)
+    }
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    sb.push_byte(S2C_SHUTTER_OPENED)
+    sb.push_u32_le(if dur < 3u64 { 3u32 } else { dur.to_u32() })
+    let spkt: Vec<u8> = std.bytes.Bytes.into_vec(move sb)
+    send_s2c(player_id, spkt.view_of())
+
+    if find_active_cam(st, player_id) is .Some(ai_) {
+        st.active_cams[ai_].shutter_close_tick = tick + dur
+    }
+    let cd_ticks: i32 = if want_flash { 10i32 } else { 2i32 }
+    let _: bool = marrow.WorldWrite.player_set_item_cooldown(player_id, st.ids.camera, cd_ticks)
+
+    // Do NOT fabricate fake photograph pixels or waste a film frame while live framebuffer readback is missing!
+    notify_player(mut st, player_id, true, "Shutter fired (world pixel capture blocked on GAP-EXP-01; film not consumed)")
+}
+
+/// Checks if a `PhotographFrameEntity` of `size` (`0`=1x1, `1`=2x2, `2`=3x3) can attach at `(dim, x, y, z)` facing `facing`.
+pub fn photo_frame_survives(st: LiveState, dim: i32, x: i32, y: i32, z: i32, facing: u8, size: u8, ignore_uid: u64) -> bool needs { marrow.WorldRead } {
+    let (nx, ny, nz): (i32, i32, i32) = dir_normal(facing)
+    let (rx, ry, rz, ux, uy, uz): (i32, i32, i32, i32, i32, i32) =
+        if facing == DIR_SOUTH { (1i32, 0i32, 0i32, 0i32, 1i32, 0i32) }
+        else if facing == DIR_NORTH { (-1i32, 0i32, 0i32, 0i32, 1i32, 0i32) }
+        else if facing == DIR_EAST { (0i32, 0i32, -1i32, 0i32, 1i32, 0i32) }
+        else if facing == DIR_WEST { (0i32, 0i32, 1i32, 0i32, 1i32, 0i32) }
+        else { (1i32, 0i32, 0i32, 0i32, 0i32, 1i32) }
+    let lo: i32 = if size == 2u8 { -1i32 } else { 0i32 }
+    let hi: i32 = if size == 0u8 { 0i32 } else { 1i32 }
+    let du: i32 = lo
+    while du <= hi {
+        let dv: i32 = lo
+        while dv <= hi {
+            let ax: i32 = x + rx * du + ux * dv
+            let ay: i32 = y + ry * du + uy * dv
+            let az: i32 = z + rz * du + uz * dv
+            // Front space must be air; supporting block behind must be non-air.
+            if marrow.WorldRead.get_block(dim, ax, ay, az) != 0u32 { return false }
+            if marrow.WorldRead.get_block(dim, ax - nx, ay - ny, az - nz) == 0u32 { return false }
+            // Avoid overlapping another frame anchored at the same cell and face.
+            let i: u64 = 0u64
+            while i < st.frames.len() {
+                if st.frames[i].uid != ignore_uid && st.frames[i].dim == dim && st.frames[i].facing == facing {
+                    let fx: i32 = st.frames[i].x
+                    let fy: i32 = st.frames[i].y
+                    let fz: i32 = st.frames[i].z
+                    let fs: i32 = st.frames[i].size.to_i32()
+                    let dx: i32 = if ax > fx { ax - fx } else { fx - ax }
+                    let dy: i32 = if ay > fy { ay - fy } else { fy - ay }
+                    let dz: i32 = if az > fz { az - fz } else { fz - az }
+                    if dx <= fs && dy <= fs && dz <= fs && (ax == fx && ay == fy && az == fz) {
+                        return false
+                    }
+                }
+                i += 1u64
+            }
+            dv += 1i32
+        }
+        du += 1i32
+    }
+    true
+}
+
+/// Spawns a host `MarrowPlainEntity` anchor for a `PhotoFrameRecord` or `CameraStandRecord`.
+pub fn spawn_frame_anchor(st: LiveState, f: PhotoFrameRecord) -> ai.EntityId needs { marrow.Data, marrow.WorldWrite } {
+    let eh: u64 = if f.is_glass { st.ids.glass_photo_frame } else { st.ids.photo_frame }
+    let .Some(def_id) = marrow.Data.find_def_id(content.TBL_ENTITY.to_u8(), eh) else { return ai.ENTITY_NULL }
+    let (cx, cy, cz): (f64, f64, f64) = photo_frame_center(f)
+    marrow.WorldWrite.spawn_entity(def_id, f.dim, marrow.Vec3d { x: cx, y: cy - 0.375f64, z: cz }, 0.375f32, 0.75f32, 1.0f32)
+}
+
+/// Spawns a host `MarrowPlainEntity` anchor for a `CameraStandRecord`.
+pub fn spawn_stand_anchor(st: LiveState, s: CameraStandRecord) -> ai.EntityId needs { marrow.Data, marrow.WorldWrite } {
+    let .Some(def_id) = marrow.Data.find_def_id(content.TBL_ENTITY.to_u8(), st.ids.camera_stand) else { return ai.ENTITY_NULL }
+    marrow.WorldWrite.spawn_entity(def_id, s.dim, marrow.Vec3d { x: s.x, y: s.y, z: s.z }, 0.35f32, 1.6f32, 1.0f32)
+}
+
+/// Saves `SAVE_KEY_WORLD` (including exported `MCP1` patches for every referenced `meta_id`).
+pub fn persist_world_state(mut st: LiveState) needs { marrow.Save } {
+    let metas: Vec<SavedMetaEntry> = Vec.new<SavedMetaEntry>()
+    let seen: Set<u32> = Set.new<u32>()
+    let i: u64 = 0u64
+    while i < st.lightrooms.len() {
+        let s: u64 = 0u64
+        while s < LR_SLOTS {
+            let mid: u32 = st.lightrooms[i].slots[s].meta_id
+            if mid != 0u32 && !seen.contains(mid) {
+                if st.meta_shadow.get_view(mid) is .Some(raw) {
+                    let _: bool = seen.insert(mid)
+                    metas.push(SavedMetaEntry { old_id: mid, mcp1: raw.slice(0u64, raw.len()) })
+                }
+            }
+            s += 1u64
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.stands.len() {
+        let mid: u32 = st.stands[i].camera.meta_id
+        if mid != 0u32 && !seen.contains(mid) {
+            if st.meta_shadow.get_view(mid) is .Some(raw) {
+                let _: bool = seen.insert(mid)
+                metas.push(SavedMetaEntry { old_id: mid, mcp1: raw.slice(0u64, raw.len()) })
+            }
+        }
+        i += 1u64
+    }
+    let frs: Vec<PhotoFrameRecord> = Vec.with_capacity<PhotoFrameRecord>(st.frames.len())
+    i = 0u64
+    while i < st.frames.len() { frs.push(photo_frame_clone(st.frames[i])); i += 1u64 }
+    let hist: Vec<FrameHistoryEntry> = Vec.with_capacity<FrameHistoryEntry>(st.history.len())
+    i = 0u64
+    while i < st.history.len() {
+        hist.push(FrameHistoryEntry {
+            uuid_hi: st.history[i].uuid_hi, uuid_lo: st.history[i].uuid_lo,
+            player_name: st.history[i].player_name.clone(), frame: frame_clone(st.history[i].frame),
+        })
+        i += 1u64
+    }
+    let eids: Vec<str> = Vec.with_capacity<str>(st.exposure_ids.len())
+    i = 0u64
+    while i < st.exposure_ids.len() { eids.push(st.exposure_ids[i].clone()); i += 1u64 }
+    let snap: WorldSaveSnapshot = WorldSaveSnapshot {
+        next_uid: st.next_uid,
+        lightrooms: st.lightrooms.slice(0u64, st.lightrooms.len()),
+        flashes: st.flashes.slice(0u64, st.flashes.len()),
+        frames: move frs,
+        stands: st.stands.slice(0u64, st.stands.len()),
+        history: move hist,
+        exposure_ids: move eids,
+        meta_entries: move metas,
+    }
+    let blob: Vec<u8> = encode_world_save(snap)
+    if marrow.Save.save_blob(SAVE_KEY_WORLD, blob.view_of()) {
+        st.dirty = false
+    }
+}
+
+/// Combines 3 `Frame` layers (R, G, B) into a new saved paletted `ExposureData` and returns its `Frame`.
+pub fn combine_chromatic_frames(
+    mut st: LiveState,
+    player_id: u32,
+    r_frame: Frame,
+    g_frame: Frame,
+    b_frame: Frame,
+) -> Option<Frame> needs { marrow.Assets, marrow.Save, marrow.WorldRead } {
+    let .Some((rw, rh, rr)) = resolve_frame_rgba(mut st, r_frame) else { return .None }
+    let .Some((gw, gh, gr)) = resolve_frame_rgba(mut st, g_frame) else { return .None }
+    let .Some((bw, bh, br)) = resolve_frame_rgba(mut st, b_frame) else { return .None }
+    let .Some((w, h, rgb)) = trichrome_combine_rgba8(rw, rh, rr.view_of(), gw, gh, gr.view_of(), bw, bh, br.view_of()) else { return .None }
+    let pi: u64 = find_palette_index(st.reg, PALETTE_ID_MAP_COLORS_PLUS)
+    let .Some(px) = palettize_floyd_steinberg(w, h, rgb.view_of(), st.reg.palettes[pi].colors.view_of()) else { return .None }
+    let uid: u64 = alloc_uid(mut st)
+    let eid: str = "chromatic_$uid"
+    let (uhi, ulo): (u64, u64) = marrow.WorldRead.player_uuid(player_id) ?? (0u64, 0u64)
+    let pname: str = marrow.WorldRead.player_name(player_id)
+    let tag: ExposureTag = ExposureTag {
+        exp_type: .Color, creator: pname.clone(),
+        creator_uuid_hi: uhi, creator_uuid_lo: ulo, unix_time: 0u64,
+        was_printed: true, loaded: false, projected: false, chromatic: true,
+    }
+    let ed: ExposureData = ExposureData {
+        width: w, height: h, pixels: move px,
+        palette_id: PALETTE_ID_MAP_COLORS_PLUS, tag: tag,
+    }
+    let _: bool = store_exposure(mut st, eid.clone(), ed)
+    let out: Frame = Frame.empty()
+    out.identifier = eid
+    out.exp_type = .Color
+    out.photographer = pname
+    out.photographer_uuid_hi = uhi
+    out.photographer_uuid_lo = ulo
+    out.flags = FRAME_FLAG_CHROMATIC
+    .Some(out)
+}
+
+priv fn resolve_frame_rgba(mut st: LiveState, f: Frame) -> Option<(u32, u32, Vec<u8>)> needs { marrow.Assets, marrow.Save } {
+    if frame_is_texture(f) {
+        let .Some(ap) = resloc_to_asset_path(f.identifier) else { return .None }
+        let h: u64 = content.id_hash_full(ap)
+        let probe: [u8; 0] = []
+        let need: i64 = marrow.Assets.read_asset(h, mut probe)
+        if need <= 0i64 || need > 524_288i64 { return .None }
+        let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+        if marrow.Assets.read_asset(h, mut buf.view_of_mut()) != need { return .None }
+        let img: image.RgbaImage = try { image.decode_png_rgba8(buf.view_of())? } catch { std.Malformed { .. } => return .None }
+        return .Some((img.width, img.height, img.pixels.slice(0u64, img.pixels.len())))
+    }
+    let .Some(ed) = get_or_load_exposure(mut st, f.identifier) else { return .None }
+    let pi: u64 = find_palette_index(st.reg, ed.palette_id)
+    let .Some(rgba) = paletted_to_rgba8(ed, st.reg.palettes[pi].colors.view_of(), .Regular, false) else { return .None }
+    .Some((ed.width, ed.height, move rgba))
+}

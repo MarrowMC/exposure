@@ -1,0 +1,232 @@
+namespace exposure
+
+// Vanilla `HOOK_ITEM_TOOLTIP` handler for all Exposure items, including
+// dynamic `SignedAlbum` title (`TOOLTIP_KIND_NAME`) and embedded `TOOLTIP_CMD_BLIT_TEX`
+// thumbnail preview for bundled texture-backed photographs.
+
+priv const TT_GRAY: u32 = 0xAAAA_AAFFu32
+priv const TT_DARK_GRAY: u32 = 0x7777_77FFu32
+priv const TT_GOLD: u32 = 0xFFAA_00FFu32
+priv const TT_AQUA: u32 = 0x55FF_FFFFu32
+priv const TT_RED: u32 = 0xFF55_55FFu32
+priv const TT_GREEN: u32 = 0x55FF_55FFu32
+priv const TT_WHITE: u32 = 0xFFFF_FFFFu32
+
+/// Handles `on_item_tooltip` for `exposure:*` items.
+pub fn handle_item_tooltip(
+    ids: IdTable,
+    reg: ExposureRegistries,
+    cfg: ExposureConfig,
+) needs { marrow.Ui, marrow.WorldRead } {
+    let .Some(tc) = marrow.Ui.tooltip_context() else { return }
+    let h: u64 = tc.item_hash
+    let mid: u32 = tc.meta_id
+    let shift: bool = (tc.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+
+    if tc.kind == marrow.TOOLTIP_KIND_NAME {
+        if h == ids.signed_album && mid != 0u32 && mid != META_INVALID {
+            let sa: SignedAlbumData = read_signed_album_data(mid)
+            if !sa.title.is_empty() {
+                let _: bool = marrow.Ui.tooltip_set_name(sa.title, TT_WHITE, 0u8)
+            }
+        }
+        return
+    }
+
+    if h == ids.camera {
+        let cd: CameraData = read_camera_data_ro(mid)
+        if cfg.camera_film_frames_tooltip && !stack_is_empty(cd.attachments[ATT_FILM]) {
+            let fs: StoredStack = cd.attachments[ATT_FILM]
+            let fd: FilmData = read_film_data(ids, fs.item_hash, fs.meta_id, cfg.default_frame_size)
+            let kind_s: str = if fd.exp_type == .Color { "Color" } else { "B&W" }
+            let _: bool = marrow.Ui.tooltip_add_line("Film: $kind_s (${fd.frames.len()}/${fd.max_frames})", TT_GRAY, 0u8)
+        }
+        if cfg.camera_details_tooltip {
+            if shift {
+                let fr: FocalRange = find_lens_range(reg, cd.attachments[ATT_LENS].item_hash)
+                    ?? FocalRange { min_mm: cfg.default_focal_min, max_mm: cfg.default_focal_max }
+                let _: bool = marrow.Ui.tooltip_add_line("Lens: ${fr.min_mm}-${fr.max_mm}mm", TT_GRAY, 0u8)
+                let _: bool = marrow.Ui.tooltip_add_line("Shutter: ${shutter_notation(cd.shutter_idx)}", TT_GRAY, 0u8)
+                if !stack_is_empty(cd.attachments[ATT_FLASH]) {
+                    let _: bool = marrow.Ui.tooltip_add_line("Flash: ${flash_mode_label(cd.flash_mode)}", TT_GRAY, 0u8)
+                }
+                if find_filter_by_item(reg, cd.attachments[ATT_FILTER].item_hash) is .Some(fi) {
+                    let _: bool = marrow.Ui.tooltip_add_line("Filter: ${reg.filters[fi].short_id}", TT_GRAY, 0u8)
+                }
+                let _: bool = marrow.Ui.tooltip_add_line("Right-click: Viewfinder | Sneak+RMB: Attachments", TT_DARK_GRAY, 0u8)
+            } else {
+                let _: bool = marrow.Ui.tooltip_add_line("Hold [Shift] for details", TT_DARK_GRAY, 0u8)
+            }
+        }
+        return
+    }
+
+    if is_film_roll(ids, h) {
+        let fd: FilmData = read_film_data(ids, h, mid, cfg.default_frame_size)
+        let _: bool = marrow.Ui.tooltip_add_line("Frames: ${fd.frames.len()}/${fd.max_frames}", TT_GRAY, 0u8)
+        if fd.style.sensitivity > 0.01f32 {
+            let _: bool = marrow.Ui.tooltip_add_line("Sensitivity: +${fd.style.sensitivity.to_i32()} stops", TT_AQUA, 0u8)
+        }
+        if fd.frame_size.to_u32() != cfg.default_frame_size {
+            let _: bool = marrow.Ui.tooltip_add_line("Frame size: ${fd.frame_size}px", TT_GRAY, 0u8)
+        }
+        if cfg.recipe_tooltips_without_jei {
+            if shift {
+                if fd.exp_type == .Color {
+                    let _: bool = marrow.Ui.tooltip_add_line("Develop: Awkward + Thick + Mundane Potions", TT_DARK_GRAY, 0u8)
+                } else {
+                    let _: bool = marrow.Ui.tooltip_add_line("Develop: Water Bottle", TT_DARK_GRAY, 0u8)
+                }
+            } else {
+                let _: bool = marrow.Ui.tooltip_add_line("Hold [Shift] for developing", TT_DARK_GRAY, 0u8)
+            }
+        }
+        if cfg.film_roll_easy_renaming {
+            let _: bool = marrow.Ui.tooltip_add_line("Right-click to rename", TT_DARK_GRAY, 0u8)
+        }
+        return
+    }
+
+    if is_developed_film(ids, h) {
+        let fd: FilmData = read_film_data(ids, h, mid, cfg.default_frame_size)
+        if !fd.frames.is_empty() {
+            let _: bool = marrow.Ui.tooltip_add_line("Frames: ${fd.frames.len()}", TT_GRAY, 0u8)
+        } else {
+            let _: bool = marrow.Ui.tooltip_add_line("Empty", TT_DARK_GRAY, 0u8)
+        }
+        if fd.frame_size.to_u32() != cfg.default_frame_size {
+            let _: bool = marrow.Ui.tooltip_add_line("Frame size: ${fd.frame_size}px", TT_GRAY, 0u8)
+        }
+        return
+    }
+
+    if is_photograph(ids, h) {
+        let pd: PhotographData = read_photo_data(mid)
+        if !pd.frame.identifier.is_empty() {
+            if cfg.photograph_photographer_tooltip && !pd.frame.photographer.is_empty() {
+                let _: bool = marrow.Ui.tooltip_add_line("Taken by ${pd.frame.photographer}", TT_GRAY, 0u8)
+            }
+            if pd.generation == 1u8 {
+                let _: bool = marrow.Ui.tooltip_add_line("Copy of original", TT_GRAY, 0u8)
+            } else if pd.generation >= 2u8 {
+                let _: bool = marrow.Ui.tooltip_add_line("Copy of a copy", TT_DARK_GRAY, 0u8)
+            }
+            if (pd.frame.flags & FRAME_FLAG_CHROMATIC) != 0u16 {
+                let _: bool = marrow.Ui.tooltip_add_line("Chromatic", TT_GOLD, 0u8)
+            }
+            // Embedded crisp thumbnail for static bundled texture-backed photographs.
+            if frame_is_texture(pd.frame) {
+                let tb: marrow.TooltipCmdBuilder = marrow.tooltip_cmd_builder_new()
+                let paper_tex: str = if h == ids.aged_photograph {
+                    "exposure:textures/photograph/aged_photograph.png"
+                } else {
+                    "exposure:textures/photograph/photograph.png"
+                }
+                let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, paper_tex, 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
+                let tint: u32 = if h == ids.aged_photograph { 0xE8C8_96FFu32 } else { 0xFFFF_FFFFu32 }
+                let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, pd.frame.identifier, 4i32, 4i32, 56u16, 56u16, 0.0f32, 0.0f32, 56u16, 56u16, tint)
+                if h == ids.aged_photograph {
+                    let _: bool = marrow.tooltip_cmd_blit_tex(mut tb, "exposure:textures/photograph/aged_photograph_overlay.png", 0i32, 0i32, 64u16, 64u16, 0.0f32, 0.0f32, 64u16, 64u16, 0xFFFF_FFFFu32)
+                }
+                let _: u32 = marrow.Ui.tooltip_add_component(64u16, 66u16, tb.buf.view_of())
+            } else {
+                let _: bool = marrow.Ui.tooltip_add_line("ID: ${pd.frame.identifier}", TT_DARK_GRAY, 0u8)
+            }
+            if cfg.recipe_tooltips_without_jei && shift {
+                if pd.generation < 2u8 && h == ids.photograph {
+                    if pd.exp_type == .BlackAndWhite {
+                        let _: bool = marrow.Ui.tooltip_add_line("Copy: Paper + Black Dye", TT_DARK_GRAY, 0u8)
+                    } else {
+                        let _: bool = marrow.Ui.tooltip_add_line("Copy: Paper + C/M/Y/K Dyes", TT_DARK_GRAY, 0u8)
+                    }
+                    let _: bool = marrow.Ui.tooltip_add_line("Age: Brown Dye + Brush", TT_DARK_GRAY, 0u8)
+                }
+            }
+        }
+        return
+    }
+
+    if h == ids.stacked_photographs {
+        let sd: StackedPhotosData = read_stacked_data(mid)
+        let _: bool = marrow.Ui.tooltip_add_line("Photographs: ${sd.items.len()}/${cfg.stacked_photographs_size}", TT_GRAY, 0u8)
+        let _: bool = marrow.Ui.tooltip_add_line("Right-click in inventory to unstack", TT_DARK_GRAY, 0u8)
+        return
+    }
+
+    if h == ids.chromatic_sheet {
+        let cd: ChromaticSheetData = read_chromatic_data(mid)
+        let n: u64 = cd.layers.len()
+        if n == 1u64 {
+            let _: bool = marrow.Ui.tooltip_add_line("Layers: R (1/3)", TT_RED, 0u8)
+        } else if n == 2u64 {
+            let _: bool = marrow.Ui.tooltip_add_line("Layers: R / G (2/3)", TT_GREEN, 0u8)
+        } else if n >= 3u64 {
+            let _: bool = marrow.Ui.tooltip_add_line("Layers: R / G / B (3/3)", TT_GOLD, 0u8)
+            let _: bool = marrow.Ui.tooltip_add_line("Right-click to combine into a photograph", TT_AQUA, 0u8)
+        }
+        return
+    }
+
+    if h == ids.album {
+        if cfg.album_show_photos_count {
+            let ad: AlbumData = read_album_data(mid)
+            let cnt: u32 = album_photo_count(ad.pages.view_of())
+            let _: bool = marrow.Ui.tooltip_add_line("Photographs: $cnt/16", TT_GRAY, 0u8)
+        }
+        return
+    }
+
+    if h == ids.signed_album {
+        let sa: SignedAlbumData = read_signed_album_data(mid)
+        if !sa.author.is_empty() {
+            let _: bool = marrow.Ui.tooltip_add_line("by ${sa.author}", TT_GRAY, 0u8)
+        }
+        if cfg.album_show_photos_count {
+            let cnt: u32 = album_photo_count(sa.pages.view_of())
+            let _: bool = marrow.Ui.tooltip_add_line("Photographs: $cnt", TT_DARK_GRAY, 0u8)
+        }
+        return
+    }
+
+    if h == ids.projector {
+        if !cfg.projecting_enabled {
+            let _: bool = marrow.Ui.tooltip_add_line("Projecting disabled in config", TT_RED, 0u8)
+        }
+        let name: str = read_custom_name(h, mid)
+        let pd: ProjectorData = read_projector_data(mid)
+        if !name.is_empty() {
+            let ms: str = match pd.mode { .Dithered => "Dithered", .Clean => "Clean" }
+            let _: bool = marrow.Ui.tooltip_add_line("Mode: $ms", TT_AQUA, 0u8)
+        }
+        if shift {
+            let _: bool = marrow.Ui.tooltip_add_line("Rename to a .png inside config/exposure/", TT_GRAY, 0u8)
+            let _: bool = marrow.Ui.tooltip_add_line("External URLs are disabled for security.", TT_DARK_GRAY, 0u8)
+            let _: bool = marrow.Ui.tooltip_add_line("Consumed on successful projection.", TT_DARK_GRAY, 0u8)
+            if !name.is_empty() {
+                let _: bool = marrow.Ui.tooltip_add_line("Right-click in inventory to cycle mode.", TT_DARK_GRAY, 0u8)
+            }
+        } else {
+            let _: bool = marrow.Ui.tooltip_add_line("Hold [Shift] for details", TT_DARK_GRAY, 0u8)
+        }
+        return
+    }
+
+    if h == ids.broken_projector {
+        let pd: ProjectorData = read_projector_data(mid)
+        if !pd.error_code.is_empty() {
+            let _: bool = marrow.Ui.tooltip_add_line("Error: ${pd.error_code}", TT_RED, 0u8)
+        }
+        let _: bool = marrow.Ui.tooltip_add_line("Repair with an Eye of Ender", TT_GRAY, 0u8)
+        return
+    }
+
+    if h == ids.camera_stand && cfg.camera_stand_tooltip {
+        let _: bool = marrow.Ui.tooltip_add_line("Place a Camera on top; trigger with redstone", TT_GRAY, 0u8)
+        return
+    }
+
+    if is_photo_frame_item(ids, h) && shift {
+        let _: bool = marrow.Ui.tooltip_add_line("Auto-sizes 1x1, 2x2, or 3x3 on any face", TT_GRAY, 0u8)
+        let _: bool = marrow.Ui.tooltip_add_line("Use Glow Ink Sac to illuminate", TT_DARK_GRAY, 0u8)
+    }
+}

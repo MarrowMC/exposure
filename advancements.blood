@@ -1,0 +1,133 @@
+namespace exposure
+
+// Server-side advancement predicate evaluator for all 14 upstream Exposure
+// adventure advancements (including all 19 `wildlife_archivist` species),
+// firing Marrow `MCRT` triggers (`exposure:frame_exposed`, `exposure:frame_printed`,
+// `exposure:photograph_enderman_eyes`, `exposure:successfully_project_image`).
+
+/// All 19 `wildlife_archivist` species IDs in exact upstream order.
+pub const WILDLIFE_SPECIES: [str; 19] = [
+    "minecraft:axolotl",
+    "minecraft:bat",
+    "minecraft:camel",
+    "minecraft:frog",
+    "minecraft:glow_squid",
+    "minecraft:squid",
+    "minecraft:ocelot",
+    "minecraft:parrot",
+    "minecraft:rabbit",
+    "minecraft:sniffer",
+    "minecraft:turtle",
+    "minecraft:bee",
+    "minecraft:dolphin",
+    "minecraft:fox",
+    "minecraft:goat",
+    "minecraft:llama",
+    "minecraft:panda",
+    "minecraft:polar_bear",
+    "minecraft:wolf",
+]
+
+/// Returns the list of `exposure:frame_exposed` `MCRT` tags satisfied by `frame` (plus `""` for root `exposure`).
+pub fn evaluate_frame_exposed_tags(frame: Frame, film_is_bw: bool, filter_is_rgb: bool) -> Vec<str> {
+    let tags: Vec<str> = Vec.with_capacity<str>(8u64)
+    tags.push("")
+    let has_flash: bool = (frame.flags & FRAME_FLAG_FLASH) != 0u16
+    let is_selfie: bool = (frame.flags & FRAME_FLAG_SELFIE) != 0u16
+    let on_stand: bool = (frame.flags & FRAME_FLAG_ON_STAND) != 0u16
+    let in_end: bool = (frame.flags & FRAME_FLAG_IN_END) != 0u16
+
+    if has_flash && frame.light_level <= 3u8 {
+        tags.push("flash_in_darkness")
+    }
+    if film_is_bw && filter_is_rgb {
+        tags.push("rgb_filter_bw")
+    }
+    if in_end {
+        tags.push("in_end")
+    }
+
+    let h_player: u64 = content.id_hash_full("minecraft:player")
+    let h_villager: u64 = content.id_hash_full("minecraft:villager")
+    let h_cat: u64 = content.id_hash_full("minecraft:cat")
+    let h_wolf: u64 = content.id_hash_full("minecraft:wolf")
+    let h_skel: u64 = content.id_hash_full("minecraft:skeleton")
+    let h_spider: u64 = content.id_hash_full("minecraft:spider")
+
+    let has_player: bool = false
+    let has_tamed_cat: bool = false
+    let has_tamed_wolf: bool = false
+    let has_far_villager: bool = false
+    let has_spider_jockey: bool = false
+
+    let i: u64 = 0u64
+    while i < frame.entities.len() {
+        let e: EntityInFrame = frame.entities[i]
+        if e.type_hash == h_player { has_player = true }
+        if e.type_hash == h_cat && e.is_tamed { has_tamed_cat = true }
+        if e.type_hash == h_wolf && e.is_tamed { has_tamed_wolf = true }
+        if e.type_hash == h_villager && e.distance >= 6.0f32 { has_far_villager = true }
+        if e.type_hash == h_skel && e.vehicle_type_hash == h_spider { has_spider_jockey = true }
+        let wi: u64 = 0u64
+        while wi < 19u64 {
+            if e.type_hash == content.id_hash_full(WILDLIFE_SPECIES[wi]) {
+                let sp: str = WILDLIFE_SPECIES[wi]
+                tags.push("wildlife_$sp")
+            }
+            wi += 1u64
+        }
+        i += 1u64
+    }
+
+    if is_selfie && has_player && frame.entities.len() == 1u64 {
+        tags.push("selfie")
+    }
+    if has_flash && has_far_villager && frame.day_time >= 13000u32 && frame.day_time <= 23000u32 {
+        tags.push("exposed_paparazzi")
+    }
+    if on_stand && has_player && has_tamed_cat && has_tamed_wolf {
+        tags.push("family_portrait")
+    }
+    if has_spider_jockey {
+        tags.push("spider_jockey")
+    }
+    tags
+}
+
+/// Returns `true` when `dir` (unit look vector) points within `half_fov_deg` of `to_target`
+/// (used for `entities_in_frame` frustum check and Enderman eye-contact check).
+@budget(max_heap_allocs: 0)
+pub fn is_in_view_cone(
+    dx: f64, dy: f64, dz: f64,
+    tx: f64, ty: f64, tz: f64,
+    max_dist: f64,
+    min_cos: f64,
+) -> Option<f32> {
+    let d2: f64 = tx * tx + ty * ty + tz * tz
+    if !std.f64.is_finite(d2) || d2 < 0.0001f64 || d2 > max_dist * max_dist {
+        return .None
+    }
+    let dist: f64 = std.f64.sqrt(d2)
+    let dot: f64 = (dx * tx + dy * ty + dz * tz) / dist
+    if dot >= min_cos { .Some(dist.to_f32()) } else { .None }
+}
+
+/// Computes the unit forward vector `(x, y, z)` from Minecraft `(yaw_deg, pitch_deg)`.
+@budget(max_heap_allocs: 0)
+pub fn look_vec_from_angles(yaw_deg: f32, pitch_deg: f32) -> (f64, f64, f64) {
+    let k: f64 = 0.017453292519943295f64
+    let yr: f64 = yaw_deg.to_f64() * k
+    let pr: f64 = pitch_deg.to_f64() * k
+    let cp: f64 = std.f64.cos(pr)
+    (-std.f64.sin(yr) * cp, -std.f64.sin(pr), std.f64.cos(yr) * cp)
+}
+
+/// Returns `true` when an entity type is in upstream `#exposure:ignores_camera`.
+@budget(max_heap_allocs: 0)
+pub fn entity_ignores_camera_default(type_hash: u64) -> bool {
+    type_hash == content.id_hash_full("minecraft:warden")
+        || type_hash == content.id_hash_full("minecraft:wither")
+        || type_hash == content.id_hash_full("minecraft:ender_dragon")
+        || type_hash == content.id_hash_full("minecraft:elder_guardian")
+        || type_hash == content.id_hash_full("minecraft:phantom")
+}

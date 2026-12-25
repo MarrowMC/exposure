@@ -1,0 +1,472 @@
+namespace exposure
+
+// Canonical resource IDs, component keys, screen IDs, network channels,
+// save-blob keys, and bundled exposure texture paths for `exposure`.
+
+/// Upstream Minecraft resource namespace (matches `marrow.blood` `id`).
+pub const EXP_NS: str = "exposure"
+
+/// Creative tab path (`exposure:exposure`).
+pub const CREATIVE_TAB_PATH: str = "exposure"
+
+/// Creative tab title translation key.
+pub const CREATIVE_TAB_TITLE_KEY: str = "itemGroup.exposure.exposure"
+
+/// Keybind path (`exposure:camera_controls` -> `key.exposure.camera_controls`).
+pub const KEYBIND_CAMERA_CONTROLS: str = "camera_controls"
+
+/// Keybind category identifier.
+pub const KEYBIND_CATEGORY: str = "exposure"
+
+// ---------------------------------------------------------------------------
+// Screen IDs (session-only, never persisted)
+// ---------------------------------------------------------------------------
+
+/// No screen open.
+pub const SCREEN_NONE: u16 = 0u16
+/// `CameraAttachmentsScreen` (in-hand or on-stand).
+pub const SCREEN_CAMERA_ATTACHMENTS: u16 = 1u16
+/// `LightroomScreen` (7-slot printing workbench).
+pub const SCREEN_LIGHTROOM: u16 = 2u16
+/// `PhotographScreen` (single or stacked photograph viewer).
+pub const SCREEN_PHOTOGRAPH: u16 = 3u16
+/// `FilmFrameInspectScreen` / `LightroomFrameInspectScreen`.
+pub const SCREEN_FILM_INSPECT: u16 = 4u16
+/// `AlbumScreen` (editable 2-page spread + signing overlay).
+pub const SCREEN_ALBUM: u16 = 5u16
+/// `AlbumViewScreen` / `LecternAlbumScreen` (read-only signed/lectern album).
+pub const SCREEN_ALBUM_VIEW: u16 = 6u16
+/// `ItemRenameScreen` (easy film roll renaming).
+pub const SCREEN_ITEM_RENAME: u16 = 7u16
+/// `ViewfinderCameraControlsScreen` (interactive camera settings over viewfinder).
+pub const SCREEN_CAMERA_CONTROLS: u16 = 8u16
+/// `ConfigScreen` (Mod Menu `OPEN_CONFIG` and `/exposure config`).
+pub const SCREEN_CONFIG: u16 = 9u16
+
+// ---------------------------------------------------------------------------
+// Network channels & save-blob keys
+// ---------------------------------------------------------------------------
+
+/// Primary control & sync channel (`xxh64("exposure:main", 0)`).
+pub const NET_CHAN_MAIN_NAME: str = "exposure:main"
+/// Chunked exposure data transfer channel (`xxh64("exposure:data", 0)`).
+pub const NET_CHAN_DATA_NAME: str = "exposure:data"
+
+/// Returns the primary `Net` channel hash.
+@budget(max_heap_allocs: 0)
+pub fn net_chan_main() -> u64 {
+    std.hash.xxh64(NET_CHAN_MAIN_NAME, 0u64)
+}
+
+/// Returns the chunked exposure-data `Net` channel hash.
+@budget(max_heap_allocs: 0)
+pub fn net_chan_data() -> u64 {
+    std.hash.xxh64(NET_CHAN_DATA_NAME, 0u64)
+}
+
+/// World-save blob key for lightrooms, flashes, frames, stands, history, and index.
+pub const SAVE_KEY_WORLD: u64 = 0x4558_505F_574C_4431u64
+/// Prefix salt XORed with `xxh64(exposure_id, 0)` for per-exposure RLE blobs.
+pub const SAVE_KEY_EXP_SALT: u64 = 0x4558_505F_494D_4700u64
+
+/// Computes the deterministic per-exposure `Save.save_blob` key for `exposure_id`.
+@budget(max_heap_allocs: 0)
+pub fn save_key_for_exposure(exposure_id: str) -> u64 {
+    let k: u64 = SAVE_KEY_EXP_SALT ^ std.hash.xxh64(exposure_id, 0x9E37_79B9_7F4A_7C15u64)
+    if k == SAVE_KEY_WORLD { k ^ 1u64 } else { k }
+}
+
+// ---------------------------------------------------------------------------
+// MCP1 component keys (stored inside `minecraft:custom_data` raw MCP1 wrapper)
+// ---------------------------------------------------------------------------
+
+/// `MCP1` key for serialized `CameraData`.
+pub const COMP_CAMERA: str = "exposure:camera"
+/// `MCP1` key for serialized `FilmData`.
+pub const COMP_FILM: str = "exposure:film"
+/// `MCP1` key for serialized `PhotographData`.
+pub const COMP_PHOTOGRAPH: str = "exposure:photograph"
+/// `MCP1` key for serialized `StackedPhotosData`.
+pub const COMP_STACKED: str = "exposure:stacked_photographs"
+/// `MCP1` key for serialized `ChromaticSheetData`.
+pub const COMP_CHROMATIC: str = "exposure:chromatic_sheet"
+/// `MCP1` key for serialized `AlbumData`.
+pub const COMP_ALBUM: str = "exposure:album"
+/// `MCP1` key for serialized `SignedAlbumData`.
+pub const COMP_SIGNED_ALBUM: str = "exposure:signed_album"
+/// `MCP1` key for serialized `ProjectorData`.
+pub const COMP_PROJECTOR: str = "exposure:projector"
+/// `MITD` numeric `MCP1` key for item fill-bar value (`i32` LE).
+pub const COMP_BAR_VAL: str = "exposure:bar_val"
+/// `MITD` numeric `MCP1` key for item fill-bar max (`i32` LE).
+pub const COMP_BAR_MAX: str = "exposure:bar_max"
+/// `MITD` numeric `MCP1` key for item fill-bar RGB (`i32` LE).
+pub const COMP_BAR_COLOR: str = "exposure:bar_color"
+/// `MITD` numeric `MCP1` key for dynamic enchantment glint (`i32` LE, `> 0` = foil).
+pub const COMP_FOIL: str = "exposure:foil"
+
+/// Vanilla `MCP1` component key for custom display name.
+pub const COMP_MC_CUSTOM_NAME: str = "minecraft:custom_name"
+/// Vanilla `MCP1` component key for item damage.
+pub const COMP_MC_DAMAGE: str = "minecraft:damage"
+/// Vanilla `MCP1` component key for max item damage.
+pub const COMP_MC_MAX_DAMAGE: str = "minecraft:max_damage"
+/// Vanilla `MCP1` component key for potion contents.
+pub const COMP_MC_POTION_CONTENTS: str = "minecraft:potion_contents"
+
+/// Upstream `FilmRollItem.BAR_BLACK_AND_WHITE` (`Mth.color(0.8, 0.8, 0.9)`).
+pub const BAR_RGB_BW: u32 = 0x00CC_CCE5u32
+/// Upstream `FilmRollItem.BAR_COLOR` (`Mth.color(0.4, 0.4, 1.0)`).
+pub const BAR_RGB_COLOR: u32 = 0x0066_66FFu32
+
+/// Precomputed `xxh64` lookup table for all `exposure` and referenced vanilla IDs.
+@derive(Copy, Eq)
+pub struct IdTable {
+    /// `exposure:lightroom`
+    pub lightroom: u64
+    /// `exposure:flash`
+    pub flash_block: u64
+    /// `exposure:camera`
+    pub camera: u64
+    /// `exposure:black_and_white_film`
+    pub bw_film: u64
+    /// `exposure:color_film`
+    pub color_film: u64
+    /// `exposure:high_sensitivity_black_and_white_film`
+    pub hs_bw_film: u64
+    /// `exposure:high_sensitivity_color_film`
+    pub hs_color_film: u64
+    /// `exposure:developed_black_and_white_film`
+    pub dev_bw_film: u64
+    /// `exposure:developed_color_film`
+    pub dev_color_film: u64
+    /// `exposure:photograph`
+    pub photograph: u64
+    /// `exposure:aged_photograph`
+    pub aged_photograph: u64
+    /// `exposure:chromatic_sheet`
+    pub chromatic_sheet: u64
+    /// `exposure:stacked_photographs`
+    pub stacked_photographs: u64
+    /// `exposure:album`
+    pub album: u64
+    /// `exposure:signed_album`
+    pub signed_album: u64
+    /// `exposure:interplanar_projector`
+    pub projector: u64
+    /// `exposure:broken_interplanar_projector`
+    pub broken_projector: u64
+    /// `exposure:photograph_frame`
+    pub photo_frame: u64
+    /// `exposure:glass_photograph_frame`
+    pub glass_photo_frame: u64
+    /// `exposure:camera_stand`
+    pub camera_stand: u64
+    /// `minecraft:paper`
+    pub mc_paper: u64
+    /// `minecraft:cyan_dye`
+    pub mc_cyan_dye: u64
+    /// `minecraft:magenta_dye`
+    pub mc_magenta_dye: u64
+    /// `minecraft:yellow_dye`
+    pub mc_yellow_dye: u64
+    /// `minecraft:black_dye`
+    pub mc_black_dye: u64
+    /// `minecraft:brown_dye`
+    pub mc_brown_dye: u64
+    /// `minecraft:brush`
+    pub mc_brush: u64
+    /// `minecraft:potion`
+    pub mc_potion: u64
+    /// `minecraft:glass_bottle`
+    pub mc_glass_bottle: u64
+    /// `minecraft:ender_eye`
+    pub mc_ender_eye: u64
+    /// `minecraft:glow_ink_sac`
+    pub mc_glow_ink_sac: u64
+    /// `minecraft:redstone_lamp`
+    pub mc_redstone_lamp: u64
+    /// `minecraft:spyglass`
+    pub mc_spyglass: u64
+    /// `minecraft:tinted_glass`
+    pub mc_tinted_glass: u64
+    /// `minecraft:debug_stick`
+    pub mc_debug_stick: u64
+    /// `minecraft:lectern`
+    pub mc_lectern: u64
+    /// `minecraft:red_stained_glass_pane`
+    pub mc_red_pane: u64
+    /// `minecraft:green_stained_glass_pane`
+    pub mc_green_pane: u64
+    /// `minecraft:blue_stained_glass_pane`
+    pub mc_blue_pane: u64
+    /// `exposure:camera_controls` keybind hash.
+    pub kb_camera_controls: u64
+}
+
+/// Constructs the precomputed `IdTable`.
+@budget(max_heap_allocs: 0)
+pub fn IdTable.new() -> IdTable {
+    IdTable {
+        lightroom: content.id_hash_full("exposure:lightroom"),
+        flash_block: content.id_hash_full("exposure:flash"),
+        camera: content.id_hash_full("exposure:camera"),
+        bw_film: content.id_hash_full("exposure:black_and_white_film"),
+        color_film: content.id_hash_full("exposure:color_film"),
+        hs_bw_film: content.id_hash_full("exposure:high_sensitivity_black_and_white_film"),
+        hs_color_film: content.id_hash_full("exposure:high_sensitivity_color_film"),
+        dev_bw_film: content.id_hash_full("exposure:developed_black_and_white_film"),
+        dev_color_film: content.id_hash_full("exposure:developed_color_film"),
+        photograph: content.id_hash_full("exposure:photograph"),
+        aged_photograph: content.id_hash_full("exposure:aged_photograph"),
+        chromatic_sheet: content.id_hash_full("exposure:chromatic_sheet"),
+        stacked_photographs: content.id_hash_full("exposure:stacked_photographs"),
+        album: content.id_hash_full("exposure:album"),
+        signed_album: content.id_hash_full("exposure:signed_album"),
+        projector: content.id_hash_full("exposure:interplanar_projector"),
+        broken_projector: content.id_hash_full("exposure:broken_interplanar_projector"),
+        photo_frame: content.id_hash_full("exposure:photograph_frame"),
+        glass_photo_frame: content.id_hash_full("exposure:glass_photograph_frame"),
+        camera_stand: content.id_hash_full("exposure:camera_stand"),
+        mc_paper: content.id_hash_full("minecraft:paper"),
+        mc_cyan_dye: content.id_hash_full("minecraft:cyan_dye"),
+        mc_magenta_dye: content.id_hash_full("minecraft:magenta_dye"),
+        mc_yellow_dye: content.id_hash_full("minecraft:yellow_dye"),
+        mc_black_dye: content.id_hash_full("minecraft:black_dye"),
+        mc_brown_dye: content.id_hash_full("minecraft:brown_dye"),
+        mc_brush: content.id_hash_full("minecraft:brush"),
+        mc_potion: content.id_hash_full("minecraft:potion"),
+        mc_glass_bottle: content.id_hash_full("minecraft:glass_bottle"),
+        mc_ender_eye: content.id_hash_full("minecraft:ender_eye"),
+        mc_glow_ink_sac: content.id_hash_full("minecraft:glow_ink_sac"),
+        mc_redstone_lamp: content.id_hash_full("minecraft:redstone_lamp"),
+        mc_spyglass: content.id_hash_full("minecraft:spyglass"),
+        mc_tinted_glass: content.id_hash_full("minecraft:tinted_glass"),
+        mc_debug_stick: content.id_hash_full("minecraft:debug_stick"),
+        mc_lectern: content.id_hash_full("minecraft:lectern"),
+        mc_red_pane: content.id_hash_full("minecraft:red_stained_glass_pane"),
+        mc_green_pane: content.id_hash_full("minecraft:green_stained_glass_pane"),
+        mc_blue_pane: content.id_hash_full("minecraft:blue_stained_glass_pane"),
+        kb_camera_controls: content.id_hash_full("exposure:camera_controls"),
+    }
+}
+
+/// Returns `true` for any of the 4 undeveloped film roll items.
+@budget(max_heap_allocs: 0)
+pub fn is_film_roll(ids: IdTable, h: u64) -> bool {
+    h == ids.bw_film || h == ids.color_film || h == ids.hs_bw_film || h == ids.hs_color_film
+}
+
+/// Returns `true` for B&W undeveloped film rolls.
+@budget(max_heap_allocs: 0)
+pub fn is_bw_film_roll(ids: IdTable, h: u64) -> bool {
+    h == ids.bw_film || h == ids.hs_bw_film
+}
+
+/// Returns `true` for color undeveloped film rolls.
+@budget(max_heap_allocs: 0)
+pub fn is_color_film_roll(ids: IdTable, h: u64) -> bool {
+    h == ids.color_film || h == ids.hs_color_film
+}
+
+/// Returns `true` for high-sensitivity film rolls (`+2.0` stops, `0.065` noise).
+@budget(max_heap_allocs: 0)
+pub fn is_high_sensitivity_film(ids: IdTable, h: u64) -> bool {
+    h == ids.hs_bw_film || h == ids.hs_color_film
+}
+
+/// Returns `true` for either developed film item.
+@budget(max_heap_allocs: 0)
+pub fn is_developed_film(ids: IdTable, h: u64) -> bool {
+    h == ids.dev_bw_film || h == ids.dev_color_film
+}
+
+/// Returns `true` for `exposure:photograph` or `exposure:aged_photograph`.
+@budget(max_heap_allocs: 0)
+pub fn is_photograph(ids: IdTable, h: u64) -> bool {
+    h == ids.photograph || h == ids.aged_photograph
+}
+
+/// Returns `true` for `exposure:photograph_frame` or `exposure:glass_photograph_frame`.
+@budget(max_heap_allocs: 0)
+pub fn is_photo_frame_item(ids: IdTable, h: u64) -> bool {
+    h == ids.photo_frame || h == ids.glass_photo_frame
+}
+
+/// Returns the canonical max stack size for Exposure items (defaults to `64` for unknown items).
+@budget(max_heap_allocs: 0)
+pub fn exposure_item_max_stack(ids: IdTable, h: u64) -> u32 {
+    if h == ids.camera
+        || h == ids.dev_bw_film
+        || h == ids.dev_color_film
+        || h == ids.photograph
+        || h == ids.aged_photograph
+        || h == ids.chromatic_sheet
+        || h == ids.stacked_photographs
+        || h == ids.album
+        || h == ids.signed_album
+        || h == ids.mc_spyglass
+        || h == ids.mc_brush
+        || h == ids.mc_potion
+    {
+        return 1u32
+    }
+    if is_film_roll(ids, h) {
+        return 16u32
+    }
+    64u32
+}
+
+/// Converts a resource location like `"exposure:textures/exposure/village/village_1.png"`
+/// to its VFS asset path `"assets/exposure/textures/exposure/village/village_1.png"`.
+pub fn resloc_to_asset_path(loc: str) -> Option<str> {
+    if loc.is_empty() || loc.len() > 192u64 {
+        return .None
+    }
+    if loc.contains("..") || loc.contains("\\") {
+        return .None
+    }
+    let colon: u64 = try { loc.find(":")? } catch { std.NotFound { .. } => return .None }
+    if colon == 0u64 || colon + 1u64 >= loc.len() {
+        return .None
+    }
+    let ns: str = loc[0u64..colon].clone()
+    let path: str = loc[(colon + 1u64)..loc.len()].clone()
+    if !is_valid_res_ns(ns) || !is_valid_res_path(path) {
+        return .None
+    }
+    let out: str = "assets/"
+    out.push(ns)
+    out.push("/")
+    out.push(path)
+    .Some(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_res_ns(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_res_path(s: str) -> bool {
+    if s.is_empty() || s.byte(0u64) == '/' { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the canonical `xxh64` of `"exposure:<sound_path>"`.
+pub fn sound_hash(path: str) -> u64 {
+    content.id_hash(EXP_NS, path)
+}
+
+/// Sound event name for the 36 registered upstream sounds.
+pub const SND_VIEWFINDER_OPEN: str = "item.camera.viewfinder_open"
+/// Sound event: viewfinder close.
+pub const SND_VIEWFINDER_CLOSE: str = "item.camera.viewfinder_close"
+/// Sound event: shutter open.
+pub const SND_SHUTTER_OPEN: str = "item.camera.shutter_open"
+/// Sound event: shutter close.
+pub const SND_SHUTTER_CLOSE: str = "item.camera.shutter_close"
+/// Sound event: long-exposure shutter ticking.
+pub const SND_SHUTTER_TICKING: str = "item.camera.shutter_ticking"
+/// Sound event: film advance.
+pub const SND_FILM_ADVANCE: str = "item.camera.film_advance"
+/// Sound event: last-frame film advance.
+pub const SND_FILM_ADVANCE_LAST: str = "item.camera.film_advance_last"
+/// Sound event: film removed.
+pub const SND_FILM_REMOVED: str = "item.camera.film_removed"
+/// Sound event: camera generic click.
+pub const SND_CAMERA_GENERIC_CLICK: str = "item.camera.generic_click"
+/// Sound event: camera button click.
+pub const SND_CAMERA_BUTTON_CLICK: str = "item.camera.button_click"
+/// Sound event: camera release button click.
+pub const SND_CAMERA_RELEASE_CLICK: str = "item.camera.release_button_click"
+/// Sound event: camera dial click.
+pub const SND_CAMERA_DIAL_CLICK: str = "item.camera.dial_click"
+/// Sound event: camera lens ring click.
+pub const SND_CAMERA_LENS_RING_CLICK: str = "item.camera.lens_ring_click"
+/// Sound event: self-timer tick.
+pub const SND_CAMERA_TIMER_TICK: str = "item.camera.timer_tick"
+/// Sound event: lens insert.
+pub const SND_LENS_INSERT: str = "item.camera.lens_insert"
+/// Sound event: lens remove.
+pub const SND_LENS_REMOVE: str = "item.camera.lens_remove"
+/// Sound event: filter insert.
+pub const SND_FILTER_INSERT: str = "item.camera.filter_insert"
+/// Sound event: filter remove.
+pub const SND_FILTER_REMOVE: str = "item.camera.filter_remove"
+/// Sound event: camera flash.
+pub const SND_FLASH: str = "item.camera.flash"
+/// Sound event: interplanar projector project.
+pub const SND_INTERPLANAR_PROJECT: str = "item.camera.interplanar_projector.project"
+/// Sound event: photograph place.
+pub const SND_PHOTO_PLACE: str = "item.photograph.place"
+/// Sound event: photograph break.
+pub const SND_PHOTO_BREAK: str = "item.photograph.break"
+/// Sound event: photograph rustle.
+pub const SND_PHOTO_RUSTLE: str = "item.photograph.rustle"
+/// Sound event: photograph frame place.
+pub const SND_FRAME_PLACE: str = "item.photograph_frame.place"
+/// Sound event: photograph frame break.
+pub const SND_FRAME_BREAK: str = "item.photograph_frame.break"
+/// Sound event: photograph frame add item.
+pub const SND_FRAME_ADD_ITEM: str = "item.photograph_frame.add_item"
+/// Sound event: photograph frame remove item.
+pub const SND_FRAME_REMOVE_ITEM: str = "item.photograph_frame.remove_item"
+/// Sound event: photograph frame rotate item.
+pub const SND_FRAME_ROTATE_ITEM: str = "item.photograph_frame.rotate_item"
+/// Sound event: camera stand place.
+pub const SND_STAND_PLACE: str = "entity.camera_stand.place"
+/// Sound event: camera stand hit.
+pub const SND_STAND_HIT: str = "entity.camera_stand.hit"
+/// Sound event: camera stand break.
+pub const SND_STAND_BREAK: str = "entity.camera_stand.break"
+/// Sound event: camera stand set camera.
+pub const SND_STAND_SET_CAMERA: str = "entity.camera_stand.set_camera"
+/// Sound event: camera stand remove camera.
+pub const SND_STAND_REMOVE_CAMERA: str = "entity.camera_stand.remove_camera"
+/// Sound event: lightroom print.
+pub const SND_LIGHTROOM_PRINT: str = "block.lightroom.print"
+/// Sound event: write note/rename.
+pub const SND_WRITE: str = "misc.write"
+/// Sound event: BSOD error.
+pub const SND_BSOD: str = "misc.bsod"
+
+/// Custom stat: interactions with Lightroom.
+pub const STAT_INTERACT_LIGHTROOM: str = "interact_with_lightroom"
+/// Custom stat: film frames exposed.
+pub const STAT_FRAMES_EXPOSED: str = "film_frames_exposed"
+/// Custom stat: camera flashes triggered.
+pub const STAT_FLASHES_TRIGGERED: str = "flashes_triggered"
+
+/// `MCRT` trigger: frame exposed.
+pub const TRIG_FRAME_EXPOSED: str = "frame_exposed"
+/// `MCRT` trigger: frame printed.
+pub const TRIG_FRAME_PRINTED: str = "frame_printed"
+/// `MCRT` trigger: photographed an Enderman's eyes.
+pub const TRIG_ENDERMAN_EYES: str = "photograph_enderman_eyes"
+/// `MCRT` trigger: successfully projected an image.
+pub const TRIG_PROJECT_IMAGE: str = "successfully_project_image"
+
+/// `FlashBlock.LIFETIME_TICKS` (`8` ticks).
+pub const FLASH_LIFETIME_TICKS: u64 = 8u64
+
+/// `Exposure.MAX_ENTITIES_IN_FRAME` (`10`).
+pub const MAX_ENTITIES_IN_FRAME: u64 = 10u64
+
+/// Bundled skeleton smirk photograph texture (grants `spooky_silly_skeletons`).
+pub const TEX_SKELETON_SMIRK: str = "exposure:textures/exposure/mineshaft/skeleton_smirk.png"

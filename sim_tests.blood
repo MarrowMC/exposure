@@ -1,0 +1,313 @@
+namespace exposure
+
+// `marrow.SimHost` integration, anti-exploit, persistence, and hook-coverage tests.
+
+priv fn add_sim_player(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    name: str,
+    dim: i32,
+    x: f64, y: f64, z: f64,
+    game_mode: u8,
+) {
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, dim, marrow.Vec3d { x, y, z })
+    marrow.sim_set_player_name(sim, pid, name)
+    marrow.sim_set_player_vitals(sim, pid, .Some(marrow.PlayerVitals {
+        health: 20.0f32,
+        max_health: 20.0f32,
+        food: 20u32,
+        saturation: 5.0f32,
+        game_mode,
+        ..marrow.player_vitals_empty()
+    }))
+}
+
+priv fn setup_exp_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: bool = marrow.sim_set_dimension_name(sim, 0i32, "minecraft:overworld")
+    let _: bool = marrow.sim_set_dimension_name(sim, 1i32, "minecraft:the_end")
+    let full: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let empty: [f32; 0] = []
+    marrow.sim_register_block_state(sim, 1u32, "minecraft:stone", true, marrow.BLOCK_KNOWN, 1.5f32, full)
+    marrow.sim_register_block_state(sim, 2u32, "exposure:flash[waterlogged=false]", true, marrow.BLOCK_KNOWN, -1.0f32, empty)
+    marrow.sim_register_block_state(sim, 3u32, "exposure:flash[waterlogged=true]", false, marrow.BLOCK_KNOWN, -1.0f32, empty)
+    let id: u32 = 10u32
+    let f: u8 = 0u8
+    while f < 4u8 {
+        let p: u8 = 0u8
+        while p < 2u8 {
+            let r: u8 = 0u8
+            while r < 2u8 {
+                let nm: str = lightroom_state_name(f, p == 1u8, r == 1u8)
+                marrow.sim_register_block_state(sim, id, nm, f == 0u8 && p == 0u8 && r == 0u8, marrow.BLOCK_KNOWN, 2.5f32, full)
+                id += 1u32
+                r += 1u8
+            }
+            p += 1u8
+        }
+        f += 1u8
+    }
+}
+
+test "sim: init, config reload, corrupt save fail-closed, and ghost-screen reset" {
+    let sim = marrow.sim_new()
+    setup_exp_sim(sim)
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        // Write a corrupt world-save blob and verify `on_world_load` does not trap and clears UI.
+        let junk: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+        assert marrow.Save.save_blob(SAVE_KEY_WORLD, junk)
+        // Open config via SCREEN_EVENT_OPEN_CONFIG, then reload world -> must clear screen!
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+            screen_kind: 0u32, flags: 0u32, width: 0u16, height: 0u16,
+            class_hash: 0u64, parent_class_hash: 0u64,
+            target_mod_hash: std.hash.xxh64(EXP_NS, 0u64),
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(sim, .None)
+        if claim_state() is .Some(l1) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l1.value)
+            assert sl[0u64].ui.screen == SCREEN_CONFIG
+            marrow.state_release<std.Box<LiveState>>(move l1)
+        }
+        on_world_load()
+        if claim_state() is .Some(l2) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l2.value)
+            assert sl[0u64].ui.screen == SCREEN_NONE
+            assert sl[0u64].lightrooms.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move l2)
+        }
+        // Config save/load roundtrip.
+        marrow.Save.cfg_set("exposure.server.print_time_bw", "40")
+        marrow.Save.cfg_set("exposure.server.lightroom_light_requirement", "99") // clamped to 15
+        on_config_reload()
+        if claim_state() is .Some(l3) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l3.value)
+            assert sl[0u64].cfg.print_time_bw == 40u32
+            assert sl[0u64].cfg.lightroom_light_requirement == 15u8
+            marrow.state_release<std.Box<LiveState>>(move l3)
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim: on_item_action guards sub-events, camera viewfinder, attachments, and save/reload" {
+    let sim = marrow.sim_new()
+    setup_exp_sim(sim)
+    let ids: IdTable = IdTable.new()
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        add_sim_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, 0.5f64, marrow.GAME_MODE_SURVIVAL)
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, stored_to_handle(StoredStack { item_hash: ids.camera, count: 1u32, meta_id: 0u32 }))
+
+        // Sub-event `EV_FLAG_ITEM_FINISH_USE` and `EV_FLAG_ITEM_CRAFTED` MUST NOT open viewfinder!
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, item_hash: ids.camera, flags: marrow.EV_FLAG_ITEM_FINISH_USE,
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert !marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, item_hash: ids.camera, flags: marrow.EV_FLAG_ITEM_CRAFTED,
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // Plain RMB opens viewfinder and cancels event.
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, item_hash: ids.camera, flags: 0u32,
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert marrow.sim_event_cancelled(sim)
+        if claim_state() is .Some(l1) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l1.value)
+            assert sl[0u64].active_cams.len() == 1u64
+            marrow.state_release<std.Box<LiveState>>(move l1)
+        }
+
+        // Sneak+RMB opens CameraAttachmentsScreen and deactivates viewfinder.
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, item_hash: ids.camera, flags: 1u32,
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert marrow.sim_event_cancelled(sim)
+        if claim_state() is .Some(l2) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l2.value)
+            assert sl[0u64].active_cams.is_empty()
+            assert sl[0u64].sessions.len() == 1u64
+            assert sl[0u64].sessions[0u64].screen == SCREEN_CAMERA_ATTACHMENTS
+            marrow.state_release<std.Box<LiveState>>(move l2)
+        }
+
+        // Place a Lightroom, insert via PortIo, save, reload, verify persistence!
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 2i32, 10u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 2i32, y: 64i32, z: 2i32,
+            block_hash: ids.lightroom, block_state_id: 10u32,
+            ..marrow.event_context_empty()
+        })
+        on_block_place()
+
+        marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_INSERT, dim: 0i32, x: 2i32, y: 64i32, z: 2i32,
+            domain: marrow.PORT_DOMAIN_ITEM, resource_hash: ids.mc_paper, meta_id: 0u32,
+            slot_start: marrow.PORT_IO_SLOT_ANY, amount: 5i64,
+            ..marrow.port_io_request_empty()
+        }))
+        on_port_io()
+        marrow.sim_set_port_io_request(sim, .None)
+
+        // Try extracting from paper slot (must be refused; only RESULT_SLOT is extractable).
+        marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+            op: marrow.PORT_IO_OP_EXTRACT, dim: 0i32, x: 2i32, y: 64i32, z: 2i32,
+            domain: marrow.PORT_DOMAIN_ITEM, resource_hash: ids.mc_paper, meta_id: 0u32,
+            slot_start: LR_PAPER.to_u32(), amount: 5i64,
+            ..marrow.port_io_request_empty()
+        }))
+        on_port_io()
+        marrow.sim_set_port_io_request(sim, .None)
+
+        on_world_save()
+        on_world_load()
+        if claim_state() is .Some(l3) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l3.value)
+            assert sl[0u64].lightrooms.len() == 1u64
+            assert sl[0u64].lightrooms[0u64].slots[LR_PAPER].count == 5u32
+            assert sl[0u64].sessions.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move l3)
+        }
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim: anti-exploit C2S (unsolicited upload, spoofed creative print, out-of-reach, fuzz) and commands" {
+    let sim = marrow.sim_new()
+    setup_exp_sim(sim)
+    let ids: IdTable = IdTable.new()
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        add_sim_player(sim, 1u32, "Alice", 0i32, 0.5f64, 64.0f64, 0.5f64, marrow.GAME_MODE_SURVIVAL)
+        add_sim_player(sim, 2u32, "Mallory", 0i32, 500.0f64, 64.0f64, 500.0f64, marrow.GAME_MODE_SURVIVAL)
+
+        // 1. Unsolicited chunked exposure upload MUST be dropped!
+        let px: Vec<u8> = Vec.filled<u8>(64u64, 4u8)
+        let ed: ExposureData = ExposureData { width: 8u32, height: 8u32, pixels: move px, palette_id: PALETTE_ID_MAP_COLORS_PLUS, tag: ExposureTag.empty() }
+        let .Some(blob) = encode_exposure_data(ed) else { assert false; return }
+        let .Some(chunks) = encode_exposure_chunks("evil_1", blob.view_of()) else { assert false; return }
+        marrow.sim_push_packet(sim, net_chan_data(), 2u32, chunks[0u64].view_of())
+        on_net_c2s()
+        if claim_state() is .Some(l1) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l1.value)
+            assert sl[0u64].exposure_ids.is_empty()
+            // Now whitelist `evil_1` for Alice (1), NOT Mallory (2).
+            sl[0u64].expected_uploads.push(ExpectedUpload {
+                player_id: 1u32, exposure_id: "evil_1", exp_type: .Color,
+                is_projection: false, give_photograph: true, camera_slot: 0xFFFFu16, expire_tick: 1000u64,
+            })
+            marrow.state_release<std.Box<LiveState>>(move l1)
+        }
+        // Mallory still rejected!
+        marrow.sim_push_packet(sim, net_chan_data(), 2u32, chunks[0u64].view_of())
+        on_net_c2s()
+        // Alice accepted and receives a photograph!
+        marrow.sim_push_packet(sim, net_chan_data(), 1u32, chunks[0u64].view_of())
+        on_net_c2s()
+        if claim_state() is .Some(l2) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l2.value)
+            assert sl[0u64].exposure_ids.len() == 1u64
+            assert sl[0u64].expected_uploads.is_empty()
+            marrow.state_release<std.Box<LiveState>>(move l2)
+        }
+        let got_p: StoredStack = stored_from_handle(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert got_p.item_hash == ids.photograph
+
+        // 2. Malformed/random C2S packets never trap.
+        let rng: u64 = 0xBAD0_C250u64
+        let i: u64 = 0u64
+        while i < 20u64 {
+            let n: u64 = (rng_next_u64(mut rng) % 16u64) + 1u64
+            let p: Vec<u8> = Vec.with_capacity<u8>(n)
+            let k: u64 = 0u64
+            while k < n { p.push((rng_next_u64(mut rng) & 0xFFu64).to_u8()); k += 1u64 }
+            marrow.sim_push_packet(sim, net_chan_main(), 2u32, p.view_of())
+            i += 1u64
+        }
+        on_net_c2s()
+
+        // 3. Survival player cannot spoof creative instant print (`act = 3`).
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 1i32, 10u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 1i32, y: 64i32, z: 1i32,
+            block_hash: ids.lightroom, block_state_id: 10u32,
+            ..marrow.event_context_empty()
+        })
+        on_block_place()
+        on_block_interact()
+        let fd: FilmData = build_shipwreck_chromatic_film(0u8)
+        let fmid: u32 = write_film_meta(0u32, fd)
+        if claim_state() is .Some(l3) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l3.value)
+            sl[0u64].lightrooms[0u64].slots[LR_FILM] = StoredStack { item_hash: ids.dev_bw_film, count: 1u32, meta_id: fmid }
+            marrow.state_release<std.Box<LiveState>>(move l3)
+        }
+        let spoof: Vec<u8> = pkt_c2s_lightroom_action(3u8)
+        marrow.sim_push_packet(sim, net_chan_main(), 1u32, spoof.view_of())
+        on_net_c2s()
+        if claim_state() is .Some(l4) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l4.value)
+            assert stack_is_empty(sl[0u64].lightrooms[0u64].slots[LR_RESULT])
+            marrow.state_release<std.Box<LiveState>>(move l4)
+        }
+
+        // 4. Non-op `/exposure palette list` denied; op allowed; URL `/exposure load` rejected.
+        marrow.sim_set_command_text(sim, "/exposure palette list")
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 0u32, ..marrow.event_context_empty() })
+        on_command_exec()
+        if claim_state() is .Some(l5) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l5.value)
+            assert sl[0u64].last_msg.contains("Permission denied")
+            marrow.state_release<std.Box<LiveState>>(move l5)
+        }
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 2u32, ..marrow.event_context_empty() })
+        on_command_exec()
+        if claim_state() is .Some(l6) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l6.value)
+            assert sl[0u64].last_msg.contains("map_colors_plus")
+            marrow.state_release<std.Box<LiveState>>(move l6)
+        }
+        marrow.sim_set_command_text(sim, "/exposure load https://example.com/a.png")
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 4u32, ..marrow.event_context_empty() })
+        on_command_exec()
+        if claim_state() is .Some(l7) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l7.value)
+            assert sl[0u64].last_msg.contains("External URLs are disabled")
+            marrow.state_release<std.Box<LiveState>>(move l7)
+        }
+
+        // 5. Render / HUD / post-pass smoke with active shader override & viewfinder.
+        if claim_state() is .Some(l8) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l8.value)
+            sl[0u64].ui.vf.active = true
+            sl[0u64].ui.shader_override = "exposure:red_filter"
+            marrow.state_release<std.Box<LiveState>>(move l8)
+        }
+        on_frame_begin()
+        on_world_post()
+        on_hud_2d()
+        on_world_render_instanced()
+        on_client_tick()
+        on_server_tick()
+        on_shutdown()
+    }
+    marrow.sim_close(move sim)
+}

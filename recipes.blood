@@ -1,0 +1,279 @@
+namespace exposure
+
+// Pure-Blood evaluators for all 6 stateful `marrow:custom_crafting` recipes:
+// 1. `exposure:black_and_white_film_developing` (B&W film + water bottle -> dev B&W film + glass bottle)
+// 2. `exposure:color_film_developing` (color film + awkward + thick + mundane -> dev color film + 3 glass bottles)
+// 3. `exposure:photograph_copying_black_and_white` (B&W photo gen<2 + paper + black dye -> copy gen+1, keeps original)
+// 4. `exposure:photograph_copying_color` (photo gen<2 + paper + C/M/Y/K dyes -> copy gen+1, keeps original)
+// 5. `exposure:photograph_aging` (photo + brown dye + brush -> aged photo, brush damaged by 1)
+// 6. `exposure:broken_interplanar_projector_fixing` (broken projector + ender eye -> projector, keeps name & mode)
+
+/// Pre-decoded metadata for one crafting-grid cell (keeps recipe matching pure & testable).
+@derive(Copy, Eq)
+pub struct CraftCell {
+    /// Stack identity.
+    pub stack: StoredStack
+    /// Potion classification (for `minecraft:potion`).
+    pub potion: PotionKind
+    /// Current damage (for `minecraft:brush`).
+    pub damage: i32
+    /// Max damage (for `minecraft:brush`, vanilla default `64`).
+    pub max_damage: i32
+    /// True if item is in `#exposure:photo_papers`.
+    pub is_paper: bool
+    /// True if item is in `#exposure:photo_agers`.
+    pub is_ager: bool
+    /// True if item is in `#exposure:cyan_printing_dyes`.
+    pub is_cyan: bool
+    /// True if item is in `#exposure:magenta_printing_dyes`.
+    pub is_magenta: bool
+    /// True if item is in `#exposure:yellow_printing_dyes`.
+    pub is_yellow: bool
+    /// True if item is in `#exposure:black_printing_dyes`.
+    pub is_black: bool
+}
+
+/// Empty `CraftCell`.
+@budget(max_heap_allocs: 0)
+pub fn CraftCell.empty() -> CraftCell {
+    CraftCell {
+        stack: StoredStack.empty(),
+        potion: .Other,
+        damage: 0i32,
+        max_damage: 64i32,
+        is_paper: false,
+        is_ager: false,
+        is_cyan: false,
+        is_magenta: false,
+        is_yellow: false,
+        is_black: false,
+    }
+}
+
+/// Builds a `CraftCell` using default vanilla item hashes (host hook overlays live `Data.tag_has`).
+@budget(max_heap_allocs: 0)
+pub fn craft_cell_from_stack(ids: IdTable, s: StoredStack, potion: PotionKind, dmg: i32, max_dmg: i32) -> CraftCell {
+    CraftCell {
+        stack: s,
+        potion: potion,
+        damage: dmg,
+        max_damage: if max_dmg > 0i32 { max_dmg } else { 64i32 },
+        is_paper: s.item_hash == ids.mc_paper,
+        is_ager: s.item_hash == ids.mc_brown_dye,
+        is_cyan: s.item_hash == ids.mc_cyan_dye,
+        is_magenta: s.item_hash == ids.mc_magenta_dye,
+        is_yellow: s.item_hash == ids.mc_yellow_dye,
+        is_black: s.item_hash == ids.mc_black_dye,
+    }
+}
+
+/// Kind of metadata transformation needed to produce the crafted result stack.
+@derive(Copy, Eq)
+pub enum CraftMatchKind {
+    /// Transfer film `MCP1` + custom name from `source_slot` to developed film.
+    DevelopBw
+    /// Transfer film `MCP1` + custom name from `source_slot` to developed color film.
+    DevelopColor
+    /// Copy `PhotographData` from `source_slot` with `generation + 1`; keep original in `source_slot`.
+    CopyPhoto
+    /// Transfer `PhotographData` + custom name from `source_slot` to `aged_photograph`; damage brush in `aux_slot`.
+    AgePhoto
+    /// Transfer `custom_name` + `ProjectorData.mode` (clearing `error_code`) to `interplanar_projector`.
+    FixProjector
+}
+
+/// Matched custom-crafting decision (before host `MCP1` interning).
+@derive(Copy, Eq)
+pub struct CraftMatch {
+    /// Transformation kind.
+    pub kind: CraftMatchKind
+    /// Output item `xxh64`.
+    pub result_item: u64
+    /// Source slot index (`0..9`).
+    pub source_slot: u64
+    /// Brush slot index for `AgePhoto` (`9` if unused).
+    pub brush_slot: u64
+    /// New brush damage for `AgePhoto` (`>= max_damage` means brush breaks).
+    pub brush_new_damage: i32
+    /// True if brush survives `AgePhoto`.
+    pub brush_survives: bool
+    /// Bitmask of slots that return `minecraft:glass_bottle`.
+    pub bottle_mask: u16
+}
+
+/// Evaluates one of the 6 `exposure:*` custom crafting recipes against `cells` (length `1..=9`).
+/// `photo_info` supplies `(exp_type, generation)` of the photograph in `cells` when present.
+@budget(max_heap_allocs: 0)
+pub fn match_exposure_recipe(
+    recipe_hash: u64,
+    ids: IdTable,
+    cells: [CraftCell],
+    photo_type: ExposureType,
+    photo_gen: u8,
+) -> Option<CraftMatch> {
+    if cells.is_empty() || cells.len() > 9u64 { return .None }
+    if recipe_hash == content.id_hash_full("exposure:black_and_white_film_developing") {
+        let film_i: u64 = 9u64
+        let water_i: u64 = 9u64
+        let i: u64 = 0u64
+        while i < cells.len() {
+            let c: CraftCell = cells[i]
+            if !stack_is_empty(c.stack) {
+                if is_bw_film_roll(ids, c.stack.item_hash) && film_i == 9u64 {
+                    film_i = i
+                } else if c.stack.item_hash == ids.mc_potion && c.potion == .Water && water_i == 9u64 {
+                    water_i = i
+                } else {
+                    return .None
+                }
+            }
+            i += 1u64
+        }
+        if film_i < 9u64 && water_i < 9u64 {
+            return .Some(CraftMatch {
+                kind: .DevelopBw, result_item: ids.dev_bw_film, source_slot: film_i,
+                brush_slot: 9u64, brush_new_damage: 0i32, brush_survives: false,
+                bottle_mask: (1u16 << water_i.to_u16()),
+            })
+        }
+        return .None
+    }
+
+    if recipe_hash == content.id_hash_full("exposure:color_film_developing") {
+        let film_i: u64 = 9u64
+        let awk_i: u64 = 9u64
+        let thk_i: u64 = 9u64
+        let mun_i: u64 = 9u64
+        let i: u64 = 0u64
+        while i < cells.len() {
+            let c: CraftCell = cells[i]
+            if !stack_is_empty(c.stack) {
+                if is_color_film_roll(ids, c.stack.item_hash) && film_i == 9u64 {
+                    film_i = i
+                } else if c.stack.item_hash == ids.mc_potion && c.potion == .Awkward && awk_i == 9u64 {
+                    awk_i = i
+                } else if c.stack.item_hash == ids.mc_potion && c.potion == .Thick && thk_i == 9u64 {
+                    thk_i = i
+                } else if c.stack.item_hash == ids.mc_potion && c.potion == .Mundane && mun_i == 9u64 {
+                    mun_i = i
+                } else {
+                    return .None
+                }
+            }
+            i += 1u64
+        }
+        if film_i < 9u64 && awk_i < 9u64 && thk_i < 9u64 && mun_i < 9u64 {
+            let bm: u16 = (1u16 << awk_i.to_u16()) | (1u16 << thk_i.to_u16()) | (1u16 << mun_i.to_u16())
+            return .Some(CraftMatch {
+                kind: .DevelopColor, result_item: ids.dev_color_film, source_slot: film_i,
+                brush_slot: 9u64, brush_new_damage: 0i32, brush_survives: false,
+                bottle_mask: bm,
+            })
+        }
+        return .None
+    }
+
+    if recipe_hash == content.id_hash_full("exposure:photograph_copying_black_and_white") {
+        let ph_i: u64 = 9u64
+        let has_p: bool = false
+        let has_k: bool = false
+        let i: u64 = 0u64
+        while i < cells.len() {
+            let c: CraftCell = cells[i]
+            if !stack_is_empty(c.stack) {
+                if c.stack.item_hash == ids.photograph && ph_i == 9u64 { ph_i = i }
+                else if c.is_paper && !has_p { has_p = true }
+                else if c.is_black && !has_k { has_k = true }
+                else { return .None }
+            }
+            i += 1u64
+        }
+        if ph_i < 9u64 && has_p && has_k && photo_type == .BlackAndWhite && photo_gen < 2u8 {
+            return .Some(CraftMatch {
+                kind: .CopyPhoto, result_item: ids.photograph, source_slot: ph_i,
+                brush_slot: 9u64, brush_new_damage: 0i32, brush_survives: false, bottle_mask: 0u16,
+            })
+        }
+        return .None
+    }
+
+    if recipe_hash == content.id_hash_full("exposure:photograph_copying_color") {
+        let ph_i: u64 = 9u64
+        let has_p: bool = false
+        let has_c: bool = false
+        let has_m: bool = false
+        let has_y: bool = false
+        let has_k: bool = false
+        let i: u64 = 0u64
+        while i < cells.len() {
+            let c: CraftCell = cells[i]
+            if !stack_is_empty(c.stack) {
+                if c.stack.item_hash == ids.photograph && ph_i == 9u64 { ph_i = i }
+                else if c.is_paper && !has_p { has_p = true }
+                else if c.is_cyan && !has_c { has_c = true }
+                else if c.is_magenta && !has_m { has_m = true }
+                else if c.is_yellow && !has_y { has_y = true }
+                else if c.is_black && !has_k { has_k = true }
+                else { return .None }
+            }
+            i += 1u64
+        }
+        if ph_i < 9u64 && has_p && has_c && has_m && has_y && has_k && photo_gen < 2u8 {
+            return .Some(CraftMatch {
+                kind: .CopyPhoto, result_item: ids.photograph, source_slot: ph_i,
+                brush_slot: 9u64, brush_new_damage: 0i32, brush_survives: false, bottle_mask: 0u16,
+            })
+        }
+        return .None
+    }
+
+    if recipe_hash == content.id_hash_full("exposure:photograph_aging") {
+        let ph_i: u64 = 9u64
+        let br_i: u64 = 9u64
+        let has_a: bool = false
+        let i: u64 = 0u64
+        while i < cells.len() {
+            let c: CraftCell = cells[i]
+            if !stack_is_empty(c.stack) {
+                if c.stack.item_hash == ids.photograph && ph_i == 9u64 { ph_i = i }
+                else if c.is_ager && !has_a { has_a = true }
+                else if c.stack.item_hash == ids.mc_brush && br_i == 9u64 { br_i = i }
+                else { return .None }
+            }
+            i += 1u64
+        }
+        if ph_i < 9u64 && br_i < 9u64 && has_a {
+            let nd: i32 = cells[br_i].damage + 1i32
+            let surv: bool = nd < cells[br_i].max_damage
+            return .Some(CraftMatch {
+                kind: .AgePhoto, result_item: ids.aged_photograph, source_slot: ph_i,
+                brush_slot: br_i, brush_new_damage: nd, brush_survives: surv, bottle_mask: 0u16,
+            })
+        }
+        return .None
+    }
+
+    if recipe_hash == content.id_hash_full("exposure:broken_interplanar_projector_fixing") {
+        let bp_i: u64 = 9u64
+        let has_e: bool = false
+        let i: u64 = 0u64
+        while i < cells.len() {
+            let c: CraftCell = cells[i]
+            if !stack_is_empty(c.stack) {
+                if c.stack.item_hash == ids.broken_projector && bp_i == 9u64 { bp_i = i }
+                else if c.stack.item_hash == ids.mc_ender_eye && !has_e { has_e = true }
+                else { return .None }
+            }
+            i += 1u64
+        }
+        if bp_i < 9u64 && has_e {
+            return .Some(CraftMatch {
+                kind: .FixProjector, result_item: ids.projector, source_slot: bp_i,
+                brush_slot: 9u64, brush_new_damage: 0i32, brush_survives: false, bottle_mask: 0u16,
+            })
+        }
+        return .None
+    }
+
+    .None
+}

@@ -1,0 +1,1337 @@
+namespace exposure
+
+// Versioned, bounded, xxh64-checksummed, fail-closed binary codecs for:
+// - `MCP1` item component payloads (camera, film, photograph, stacked, chromatic, album, signed album, projector)
+// - Per-exposure RLE-compressed `ExposureData` blobs (save & chunked net)
+// - World save blob (`SAVE_KEY_WORLD`) including exported `MCP1` meta table for reload-safe `meta_id` remapping
+// - Vanilla `minecraft:potion_contents` NBT tag inspection (`water`, `awkward`, `thick`, `mundane`)
+// - `minecraft:custom_model_data` SNBT patch builders for `26.4.1` `assets/exposure/items/*.json`
+// - Strict path, filename, and exposure-ID security validators (no traversal, no URLs, no reserved names)
+
+/// Magic prefix for `ExposureData` RLE blobs (`"EXPD"`).
+pub const MAGIC_EXPD: u32 = 0x4450_5845u32
+/// Magic prefix for world save blobs (`"EXPW"`).
+pub const MAGIC_EXPW: u32 = 0x5750_5845u32
+/// Magic prefix for `MCP1` item payloads (`"EXPI"`).
+pub const MAGIC_EXPI: u32 = 0x4950_5845u32
+/// Current codec version.
+pub const CODEC_VER: u8 = 1u8
+
+/// Maximum `MCP1` payload size we read/write (`64 KiB`).
+pub const MAX_MCP1_BYTES: u64 = 65_000u64
+/// Maximum world save blob size (`16 MiB`).
+pub const MAX_WORLD_SAVE_BYTES: u64 = 16_777_216u64
+/// Maximum persisted lightrooms / frames / stands / history entries (anti-OOM).
+pub const MAX_SAVED_RECORDS: u64 = 16_384u64
+/// Maximum frame history entries kept on server.
+pub const MAX_FRAME_HISTORY: u64 = 256u64
+/// Maximum saved exposure index entries.
+pub const MAX_EXPOSURE_INDEX: u64 = 8_192u64
+
+// ---------------------------------------------------------------------------
+// Security validators (fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Validates an exposure ID (`1..=128` ASCII `[A-Za-z0-9_.-]`, no `..`, no leading `.`).
+@budget(max_heap_allocs: 0)
+pub fn is_safe_exposure_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > MAX_EXPOSURE_ID_BYTES { return false }
+    if id.byte(0u64) == '.' { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = id.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.'
+        if !ok { return false }
+        if c == '.' && i + 1u64 < n && id.byte(i + 1u64) == '.' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` if `s` looks like an HTTP(S) or other URI scheme (always rejected).
+@budget(max_heap_allocs: 0)
+pub fn looks_like_url(s: str) -> bool {
+    if s.len() < 4u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() && i < 16u64 {
+        let c: u8 = s.byte(i)
+        if c == ':' { return true }
+        if c == '/' || c == '\\' { return false }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn seg_eq_ci(s: str, start: u64, end: u64, lit: str) -> bool {
+    if end - start != lit.len() { return false }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if ascii_lower(s.byte(start + i)) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_reserved_win_segment(s: str, start: u64, end: u64) -> bool {
+    if end <= start { return true }
+    // Strip extension before checking CON/PRN/AUX/NUL/COM1..9/LPT1..9.
+    let stem_end: u64 = start
+    while stem_end < end && s.byte(stem_end) != '.' {
+        stem_end += 1u64
+    }
+    if stem_end == start { return true } // leading dot (`.`, `..`, dotfiles)
+    let sl: u64 = stem_end - start
+    if sl == 3u64 {
+        return seg_eq_ci(s, start, stem_end, "con")
+            || seg_eq_ci(s, start, stem_end, "prn")
+            || seg_eq_ci(s, start, stem_end, "aux")
+            || seg_eq_ci(s, start, stem_end, "nul")
+    }
+    if sl == 4u64 {
+        let last: u8 = s.byte(stem_end - 1u64)
+        if last >= '1' && last <= '9' {
+            return seg_eq_ci(s, start, start + 3u64, "com")
+                || seg_eq_ci(s, start, start + 3u64, "lpt")
+        }
+    }
+    let tail: u8 = s.byte(end - 1u64)
+    tail == '.' || tail == ' '
+}
+
+/// Validates a strictly relative local file path (for `Files.read` under `<gameDir>/config/exposure/`
+/// and export validation). Rejects URLs, drive letters, `..`, backslashes, leading/trailing `/`,
+/// control chars, dotfiles, Windows reserved names, and non-matching extensions.
+@budget(max_heap_allocs: 0)
+pub fn is_safe_relative_path(path: str, required_ext_lower: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 || n > MAX_RENAME_BYTES { return false }
+    if looks_like_url(path) { return false }
+    if path.byte(0u64) == '/' || path.byte(n - 1u64) == '/' { return false }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = path.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' {
+            return false
+        }
+        if c == '/' {
+            if is_reserved_win_segment(path, seg_start, i) { return false }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if is_reserved_win_segment(path, seg_start, n) { return false }
+    if !required_ext_lower.is_empty() {
+        let el: u64 = required_ext_lower.len()
+        if n <= el { return false }
+        if !seg_eq_ci(path, n - el, n, required_ext_lower) { return false }
+    }
+    true
+}
+
+/// Validates a strictly relative `.png` path (never allows URLs or traversal).
+@budget(max_heap_allocs: 0)
+pub fn is_safe_relative_png_path(path: str) -> bool {
+    is_safe_relative_path(path, ".png")
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 boundary and strips ASCII control chars (except `\n` when allowed).
+pub fn sanitize_text(s: str, max_bytes: u64, allow_newline: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if s.len() < max_bytes { s.len() } else { max_bytes })
+    let limit: u64 = if s.len() > max_bytes { s.floor_char_boundary(max_bytes) } else { s.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        let c: u8 = s.byte(i)
+        if c >= 0x20u8 && c != 0x7Fu8 {
+            b.push_byte(c)
+        } else if allow_newline && c == '\n' {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level bounded cursor reader/writer (little-endian)
+// ---------------------------------------------------------------------------
+
+/// Cursor index for bounded little-endian decoding.
+@derive(Copy, Eq)
+pub struct BinReader {
+    /// Current byte offset.
+    pub pos: u64
+    /// True once any read failed bounds or validation.
+    pub failed: bool
+}
+
+/// Creates a `BinReader` at offset `0`.
+@budget(max_heap_allocs: 0)
+pub fn BinReader.new() -> BinReader {
+    BinReader { pos: 0u64, failed: false }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_u8(mut r: BinReader, src: [u8]) -> u8 {
+    if r.failed || r.pos + 1u64 > src.len() { r.failed = true; return 0u8 }
+    let v: u8 = src[r.pos]
+    r.pos += 1u64
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_bool(mut r: BinReader, src: [u8]) -> bool {
+    let v: u8 = rd_u8(mut r, src)
+    if v > 1u8 { r.failed = true; return false }
+    v == 1u8
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_u16(mut r: BinReader, src: [u8]) -> u16 {
+    if r.failed || r.pos + 2u64 > src.len() { r.failed = true; return 0u16 }
+    let v: u16 = wire.get_u16_le(src, r.pos)
+    r.pos += 2u64
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_u32(mut r: BinReader, src: [u8]) -> u32 {
+    if r.failed || r.pos + 4u64 > src.len() { r.failed = true; return 0u32 }
+    let v: u32 = wire.get_u32_le(src, r.pos)
+    r.pos += 4u64
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_i32(mut r: BinReader, src: [u8]) -> i32 {
+    if r.failed || r.pos + 4u64 > src.len() { r.failed = true; return 0i32 }
+    let v: i32 = wire.get_i32_le(src, r.pos)
+    r.pos += 4u64
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_u64(mut r: BinReader, src: [u8]) -> u64 {
+    if r.failed || r.pos + 8u64 > src.len() { r.failed = true; return 0u64 }
+    let v: u64 = wire.get_u64_le(src, r.pos)
+    r.pos += 8u64
+    v
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_f32(mut r: BinReader, src: [u8]) -> f32 {
+    let bits: u32 = rd_u32(mut r, src)
+    let f: f32 = std.f32.from_bits(bits)
+    if !std.f32.is_finite(f) { r.failed = true; return 0.0f32 }
+    f
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rd_f64(mut r: BinReader, src: [u8]) -> f64 {
+    let bits: u64 = rd_u64(mut r, src)
+    let f: f64 = std.f64.from_bits(bits)
+    if !std.f64.is_finite(f) { r.failed = true; return 0.0f64 }
+    f
+}
+
+/// Reads a `u16`-length-prefixed UTF-8 string bounded by `max_len`.
+pub fn rd_str(mut r: BinReader, src: [u8], max_len: u64) -> str {
+    let n: u64 = rd_u16(mut r, src).to_u64()
+    if r.failed || n > max_len || r.pos + n > src.len() { r.failed = true; return "" }
+    let sl: [u8] = src[r.pos..(r.pos + n)]
+    r.pos += n
+    try { std.text.from_utf8_slice(sl)? } catch {
+        std.Malformed { .. } => {
+            r.failed = true
+            ""
+        },
+    }
+}
+
+/// Reads a `u32`-length-prefixed byte vector bounded by `max_len`.
+pub fn rd_bytes(mut r: BinReader, src: [u8], max_len: u64) -> Vec<u8> {
+    let n: u64 = rd_u32(mut r, src).to_u64()
+    if r.failed || n > max_len || r.pos + n > src.len() { r.failed = true; return Vec.new<u8>() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[r.pos + i])
+        i += 1u64
+    }
+    r.pos += n
+    out
+}
+
+/// Writes a `bool` byte (`0` or `1`).
+pub fn wr_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Writes an `f32` in little-endian IEEE-754 bits (clamping non-finite to `0.0`).
+pub fn wr_f32(mut b: std.bytes.Bytes, v: f32) {
+    let safe: f32 = if std.f32.is_finite(v) { v } else { 0.0f32 }
+    b.push_u32_le(std.f32.to_bits(safe))
+}
+
+/// Writes an `f64` in little-endian IEEE-754 bits (clamping non-finite to `0.0`).
+pub fn wr_f64(mut b: std.bytes.Bytes, v: f64) {
+    let safe: f64 = if std.f64.is_finite(v) { v } else { 0.0f64 }
+    b.push_u64_le(std.f64.to_bits(safe))
+}
+
+/// Writes an `i32` in little-endian two's complement.
+pub fn wr_i32(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+/// Writes a `u16`-length-prefixed UTF-8 string (truncating safely at `max_len`).
+pub fn wr_str(mut b: std.bytes.Bytes, s: str, max_len: u64) {
+    let cap: u64 = if max_len > 65535u64 { 65535u64 } else { max_len }
+    let n: u64 = if s.len() > cap { s.floor_char_boundary(cap) } else { s.len() }
+    b.push_u16_le(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(s.byte(i))
+        i += 1u64
+    }
+}
+
+/// Writes a `u32`-length-prefixed byte slice.
+pub fn wr_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+/// Appends a trailing 8-byte `xxh64` integrity checksum over `b`.
+pub fn seal_checksum(move b: std.bytes.Bytes) -> Vec<u8> {
+    let h: u64 = std.hash.xxh64(b.view_of(), 0u64)
+    b.push_u64_le(h)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Verifies the trailing 8-byte `xxh64` checksum and returns the payload byte length.
+@budget(max_heap_allocs: 0)
+pub fn verify_checksum(raw: [u8]) -> Option<u64> {
+    if raw.len() < 8u64 { return .None }
+    let body_len: u64 = raw.len() - 8u64
+    let want: u64 = wire.get_u64_le(raw, body_len)
+    let got: u64 = std.hash.xxh64(raw[0u64..body_len], 0u64)
+    if want == got { .Some(body_len) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Shared struct encoders/decoders
+// ---------------------------------------------------------------------------
+
+/// Writes a `StoredStack`.
+pub fn wr_stack(mut b: std.bytes.Bytes, s: StoredStack) {
+    if stack_is_empty(s) {
+        b.push_u64_le(0u64)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+    } else {
+        b.push_u64_le(s.item_hash)
+        b.push_u32_le(s.count)
+        b.push_u32_le(s.meta_id)
+    }
+}
+
+/// Reads a `StoredStack` (validates count `<= 99`).
+@budget(max_heap_allocs: 0)
+pub fn rd_stack(mut r: BinReader, src: [u8]) -> StoredStack {
+    let h: u64 = rd_u64(mut r, src)
+    let c: u32 = rd_u32(mut r, src)
+    let m: u32 = rd_u32(mut r, src)
+    if c > 99u32 || (h == 0u64 && c != 0u32) || (h != 0u64 && c == 0u32) {
+        r.failed = true
+        return StoredStack.empty()
+    }
+    StoredStack { item_hash: h, count: c, meta_id: m }
+}
+
+/// Writes a `Frame`.
+pub fn wr_frame(mut b: std.bytes.Bytes, f: Frame) {
+    wr_str(mut b, f.identifier, 192u64)
+    b.push_byte(exposure_type_to_u8(f.exp_type))
+    wr_str(mut b, f.photographer, 64u64)
+    b.push_u64_le(f.photographer_uuid_hi)
+    b.push_u64_le(f.photographer_uuid_lo)
+    b.push_u64_le(f.timestamp_unix)
+    wr_i32(mut b, f.dim)
+    wr_i32(mut b, f.pos_x)
+    wr_i32(mut b, f.pos_y)
+    wr_i32(mut b, f.pos_z)
+    b.push_u16_le(f.focal_length)
+    b.push_byte(f.shutter_idx)
+    b.push_byte(f.light_level)
+    b.push_u32_le(f.day_time)
+    b.push_u16_le(f.flags)
+    let ch: u8 = match f.color_channel { .None => 0u8, .Red => 1u8, .Green => 2u8, .Blue => 3u8 }
+    b.push_byte(ch)
+    let en: u64 = if f.entities.len() > MAX_ENTITIES_IN_FRAME { MAX_ENTITIES_IN_FRAME } else { f.entities.len() }
+    b.push_byte(en.to_u8())
+    let i: u64 = 0u64
+    while i < en {
+        let e: EntityInFrame = f.entities[i]
+        b.push_u64_le(e.type_hash)
+        wr_f32(mut b, e.distance)
+        wr_bool(mut b, e.is_tamed)
+        b.push_u64_le(e.vehicle_type_hash)
+        i += 1u64
+    }
+}
+
+/// Reads a `Frame`.
+pub fn rd_frame(mut r: BinReader, src: [u8]) -> Frame {
+    let id: str = rd_str(mut r, src, 192u64)
+    let et_b: u8 = rd_u8(mut r, src)
+    let et: ExposureType = match exposure_type_from_u8(et_b) {
+        .Some(v) => v,
+        .None => { r.failed = true; .BlackAndWhite },
+    }
+    let photog: str = rd_str(mut r, src, 64u64)
+    let uhi: u64 = rd_u64(mut r, src)
+    let ulo: u64 = rd_u64(mut r, src)
+    let ts: u64 = rd_u64(mut r, src)
+    let dim: i32 = rd_i32(mut r, src)
+    let px: i32 = rd_i32(mut r, src)
+    let py: i32 = rd_i32(mut r, src)
+    let pz: i32 = rd_i32(mut r, src)
+    let fl: u16 = rd_u16(mut r, src)
+    let si: u8 = rd_u8(mut r, src)
+    let ll: u8 = rd_u8(mut r, src)
+    let dt: u32 = rd_u32(mut r, src)
+    let flags: u16 = rd_u16(mut r, src)
+    let ch_b: u8 = rd_u8(mut r, src)
+    let ch: ColorChannel = if ch_b == 0u8 { .None }
+        else if ch_b == 1u8 { .Red }
+        else if ch_b == 2u8 { .Green }
+        else if ch_b == 3u8 { .Blue }
+        else { r.failed = true; .None }
+    let en: u64 = rd_u8(mut r, src).to_u64()
+    if si >= SHUTTER_SPEED_COUNT || ll > 15u8 || en > MAX_ENTITIES_IN_FRAME {
+        r.failed = true
+        return Frame.empty()
+    }
+    let ents: Vec<EntityInFrame> = Vec.with_capacity<EntityInFrame>(en)
+    let i: u64 = 0u64
+    while i < en {
+        let th: u64 = rd_u64(mut r, src)
+        let dist: f32 = rd_f32(mut r, src)
+        let tamed: bool = rd_bool(mut r, src)
+        let vh: u64 = rd_u64(mut r, src)
+        ents.push(EntityInFrame { type_hash: th, distance: dist, is_tamed: tamed, vehicle_type_hash: vh })
+        i += 1u64
+    }
+    Frame {
+        identifier: id, exp_type: et, photographer: photog,
+        photographer_uuid_hi: uhi, photographer_uuid_lo: ulo, timestamp_unix: ts,
+        dim: dim, pos_x: px, pos_y: py, pos_z: pz,
+        focal_length: fl, shutter_idx: si, light_level: ll, day_time: dt,
+        flags: flags, color_channel: ch, entities: move ents,
+    }
+}
+
+priv fn wr_film_style(mut b: std.bytes.Bytes, s: FilmStyle) {
+    wr_f32(mut b, s.sensitivity)
+    wr_f32(mut b, s.contrast)
+    b.push_byte(s.levels.shadows)
+    wr_f32(mut b, s.levels.midtones)
+    b.push_byte(s.levels.highlights)
+    b.push_byte(s.levels.black)
+    b.push_byte(s.levels.white)
+    wr_f32(mut b, s.hsb.hue)
+    wr_f32(mut b, s.hsb.saturation)
+    wr_f32(mut b, s.hsb.brightness)
+    wr_f32(mut b, s.color_balance.red)
+    wr_f32(mut b, s.color_balance.green)
+    wr_f32(mut b, s.color_balance.blue)
+    wr_f32(mut b, s.noise)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rd_film_style(mut r: BinReader, src: [u8]) -> FilmStyle {
+    let sens: f32 = rd_f32(mut r, src)
+    let con: f32 = rd_f32(mut r, src)
+    let sh: u8 = rd_u8(mut r, src)
+    let mid: f32 = rd_f32(mut r, src)
+    let hi: u8 = rd_u8(mut r, src)
+    let blk: u8 = rd_u8(mut r, src)
+    let wht: u8 = rd_u8(mut r, src)
+    let hh: f32 = rd_f32(mut r, src)
+    let hs: f32 = rd_f32(mut r, src)
+    let hb: f32 = rd_f32(mut r, src)
+    let cr: f32 = rd_f32(mut r, src)
+    let cg: f32 = rd_f32(mut r, src)
+    let cb: f32 = rd_f32(mut r, src)
+    let noise: f32 = rd_f32(mut r, src)
+    if sens < -10.0f32 || sens > 10.0f32 || con < -1.0f32 || con > 1.0f32 || noise < 0.0f32 || noise > 1.0f32 {
+        r.failed = true
+        return FilmStyle.empty()
+    }
+    FilmStyle {
+        sensitivity: sens, contrast: con,
+        levels: Levels { shadows: sh, midtones: mid, highlights: hi, black: blk, white: wht },
+        hsb: HsbShift { hue: hh, saturation: hs, brightness: hb },
+        color_balance: ColorBalance { red: cr, green: cg, blue: cb },
+        noise: noise,
+    }
+}
+
+priv fn wr_photo(mut b: std.bytes.Bytes, p: PhotographData) {
+    wr_frame(mut b, p.frame)
+    b.push_byte(exposure_type_to_u8(p.exp_type))
+    b.push_byte(p.generation)
+}
+
+priv fn rd_photo(mut r: BinReader, src: [u8]) -> PhotographData {
+    let f: Frame = rd_frame(mut r, src)
+    let et: ExposureType = match exposure_type_from_u8(rd_u8(mut r, src)) {
+        .Some(v) => v,
+        .None => { r.failed = true; .BlackAndWhite },
+    }
+    let gen: u8 = rd_u8(mut r, src)
+    if gen > 3u8 { r.failed = true }
+    PhotographData { frame: f, exp_type: et, generation: gen }
+}
+
+priv fn wr_album_page(mut b: std.bytes.Bytes, p: AlbumPage) {
+    wr_bool(mut b, p.has_photo)
+    if p.has_photo {
+        wr_bool(mut b, p.aged)
+        wr_photo(mut b, p.photo)
+        wr_str(mut b, p.photo_name, MAX_RENAME_BYTES)
+    }
+    wr_str(mut b, p.note, MAX_ALBUM_NOTE_BYTES)
+}
+
+priv fn rd_album_page(mut r: BinReader, src: [u8]) -> AlbumPage {
+    let hp: bool = rd_bool(mut r, src)
+    let aged: bool = if hp { rd_bool(mut r, src) } else { false }
+    let photo: PhotographData = if hp { rd_photo(mut r, src) } else { PhotographData.empty() }
+    let pname: str = if hp { rd_str(mut r, src, MAX_RENAME_BYTES) } else { "" }
+    let note: str = rd_str(mut r, src, MAX_ALBUM_NOTE_BYTES)
+    AlbumPage { has_photo: hp, aged: aged, photo: photo, photo_name: pname, note: note }
+}
+
+priv fn begin_item(kind: u8, cap: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    b.push_u32_le(MAGIC_EXPI)
+    b.push_byte(CODEC_VER)
+    b.push_byte(kind)
+    b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn open_item(raw: [u8], want_kind: u8) -> Option<(BinReader, u64)> {
+    let .Some(body_len) = verify_checksum(raw) else { return .None }
+    if body_len < 6u64 { return .None }
+    let r: BinReader = BinReader.new()
+    let m: u32 = rd_u32(mut r, raw[0u64..body_len])
+    let v: u8 = rd_u8(mut r, raw[0u64..body_len])
+    let k: u8 = rd_u8(mut r, raw[0u64..body_len])
+    if r.failed || m != MAGIC_EXPI || v != CODEC_VER || k != want_kind { return .None }
+    .Some((r, body_len))
+}
+
+// ---------------------------------------------------------------------------
+// Item component codecs (`MCP1` payloads)
+// ---------------------------------------------------------------------------
+
+/// Self-contained camera payload including optional embedded `MCP1` bytes for each attachment
+/// so loaded film frames, custom names, and projector settings survive save/reload.
+pub struct CameraBlob {
+    /// Decoded camera data (`attachments[i].meta_id` is refreshed on hydrate).
+    pub data: CameraData
+    /// Exported `MCP1` bytes for each of the 4 attachment slots (empty if unpatched).
+    pub att_mcp1: Vec<Vec<u8>>
+}
+
+/// Encodes `CameraData` + 4 optional attachment `MCP1` blobs.
+pub fn encode_camera_blob(c: CameraData, att_mcp1: [Vec<u8>]) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_item(1u8, 256u64)
+    b.push_u64_le(c.camera_id)
+    wr_bool(mut b, c.gold)
+    wr_bool(mut b, c.active)
+    wr_bool(mut b, c.selfie)
+    b.push_byte(c.shutter_idx)
+    b.push_byte(match c.guide { .None => 0u8, .Crosshair => 1u8, .Quads => 2u8, .RuleOfThirds => 3u8 })
+    b.push_byte(match c.self_timer { .Off => 0u8, .One => 1u8, .Two => 2u8, .Five => 3u8, .Ten => 4u8 })
+    b.push_byte(match c.flash_mode { .Off => 0u8, .On => 1u8, .Auto => 2u8 })
+    wr_f32(mut b, c.zoom)
+    wr_f32(mut b, c.selfie_rot_x)
+    wr_f32(mut b, c.selfie_rot_y)
+    b.push_u64_le(c.shutter_close_tick)
+    b.push_u64_le(c.timer_start_tick)
+    b.push_u64_le(c.timer_end_tick)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        wr_stack(mut b, c.attachments[i])
+        if i < att_mcp1.len() && !stack_is_empty(c.attachments[i]) {
+            wr_bytes(mut b, att_mcp1[i].view_of())
+        } else {
+            b.push_u32_le(0u32)
+        }
+        i += 1u64
+    }
+    seal_checksum(move b)
+}
+
+/// Decodes a `CameraBlob`.
+pub fn decode_camera_blob(raw: [u8]) -> Option<CameraBlob> {
+    let .Some((r0, bl)) = open_item(raw, 1u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let cid: u64 = rd_u64(mut r, body)
+    let gold: bool = rd_bool(mut r, body)
+    let active: bool = rd_bool(mut r, body)
+    let selfie: bool = rd_bool(mut r, body)
+    let si: u8 = rd_u8(mut r, body)
+    let gb: u8 = rd_u8(mut r, body)
+    let tb: u8 = rd_u8(mut r, body)
+    let fb: u8 = rd_u8(mut r, body)
+    if si >= SHUTTER_SPEED_COUNT || gb > 3u8 || tb > 4u8 || fb > 2u8 { return .None }
+    let zoom: f32 = rd_f32(mut r, body)
+    let srx: f32 = rd_f32(mut r, body)
+    let sry: f32 = rd_f32(mut r, body)
+    let sct: u64 = rd_u64(mut r, body)
+    let tst: u64 = rd_u64(mut r, body)
+    let tet: u64 = rd_u64(mut r, body)
+    if zoom < 0.0f32 || zoom > 1.0f32 { return .None }
+    let atts: [StoredStack; 4] = [StoredStack.empty(); 4]
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        atts[i] = rd_stack(mut r, body)
+        blobs.push(rd_bytes(mut r, body, 16_384u64))
+        i += 1u64
+    }
+    if r.failed || r.pos != bl { return .None }
+    let guide: CompositionGuide = if gb == 1u8 { .Crosshair } else if gb == 2u8 { .Quads } else if gb == 3u8 { .RuleOfThirds } else { .None }
+    let timer: SelfTimer = if tb == 1u8 { .One } else if tb == 2u8 { .Two } else if tb == 3u8 { .Five } else if tb == 4u8 { .Ten } else { .Off }
+    let flash: FlashMode = if fb == 1u8 { .On } else if fb == 2u8 { .Auto } else { .Off }
+    .Some(CameraBlob {
+        data: CameraData {
+            camera_id: cid, gold: gold, active: active, selfie: selfie,
+            shutter_idx: si, guide: guide, self_timer: timer, flash_mode: flash,
+            zoom: zoom, selfie_rot_x: srx, selfie_rot_y: sry,
+            shutter_close_tick: sct, timer_start_tick: tst, timer_end_tick: tet,
+            attachments: atts,
+        },
+        att_mcp1: move blobs,
+    })
+}
+
+/// Encodes `FilmData`.
+pub fn encode_film(d: FilmData) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_item(2u8, 128u64 + d.frames.len() * 96u64)
+    b.push_byte(exposure_type_to_u8(d.exp_type))
+    b.push_u16_le(d.max_frames)
+    b.push_u16_le(d.frame_size)
+    wr_film_style(mut b, d.style)
+    wr_str(mut b, d.palette_id, 128u64)
+    b.push_byte(match d.dither_mode { .Dithered => 0u8, .Clean => 1u8 })
+    let n: u64 = if d.frames.len() > MAX_FILM_FRAMES { MAX_FILM_FRAMES } else { d.frames.len() }
+    b.push_u16_le(n.to_u16())
+    let i: u64 = 0u64
+    while i < n {
+        wr_frame(mut b, d.frames[i])
+        i += 1u64
+    }
+    seal_checksum(move b)
+}
+
+/// Decodes `FilmData`.
+pub fn decode_film(raw: [u8]) -> Option<FilmData> {
+    let .Some((r0, bl)) = open_item(raw, 2u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let .Some(et) = exposure_type_from_u8(rd_u8(mut r, body)) else { return .None }
+    let mf: u16 = rd_u16(mut r, body)
+    let fs: u16 = rd_u16(mut r, body)
+    let st: FilmStyle = rd_film_style(mut r, body)
+    let pid: str = rd_str(mut r, body, 128u64)
+    let dm_b: u8 = rd_u8(mut r, body)
+    let n: u64 = rd_u16(mut r, body).to_u64()
+    if mf < 1u16 || mf > 256u16 || fs < 1u16 || fs > 2048u16 || dm_b > 1u8 || n > MAX_FILM_FRAMES {
+        return .None
+    }
+    let frames: Vec<Frame> = Vec.with_capacity<Frame>(n)
+    let i: u64 = 0u64
+    while i < n {
+        frames.push(rd_frame(mut r, body))
+        if r.failed { return .None }
+        i += 1u64
+    }
+    if r.failed || r.pos != bl { return .None }
+    .Some(FilmData {
+        exp_type: et, max_frames: mf, frame_size: fs, style: st,
+        palette_id: if pid.is_empty() { PALETTE_ID_MAP_COLORS_PLUS } else { pid },
+        dither_mode: if dm_b == 1u8 { .Clean } else { .Dithered },
+        frames: move frames,
+    })
+}
+
+/// Encodes `PhotographData`.
+pub fn encode_photograph(p: PhotographData) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_item(3u8, 128u64)
+    wr_photo(mut b, p)
+    seal_checksum(move b)
+}
+
+/// Decodes `PhotographData`.
+pub fn decode_photograph(raw: [u8]) -> Option<PhotographData> {
+    let .Some((r0, bl)) = open_item(raw, 3u8) else { return .None }
+    let r: BinReader = r0
+    let p: PhotographData = rd_photo(mut r, raw[0u64..bl])
+    if r.failed || r.pos != bl { .None } else { .Some(p) }
+}
+
+/// Encodes `StackedPhotosData`.
+pub fn encode_stacked(d: StackedPhotosData) -> Vec<u8> {
+    let n: u64 = if d.items.len() > MAX_STACKED_PHOTOS_HARD { MAX_STACKED_PHOTOS_HARD } else { d.items.len() }
+    let b: std.bytes.Bytes = begin_item(4u8, 32u64 + n * 128u64)
+    b.push_byte(n.to_u8())
+    let i: u64 = 0u64
+    while i < n {
+        wr_bool(mut b, d.items[i].aged)
+        wr_photo(mut b, d.items[i].photo)
+        wr_str(mut b, d.items[i].custom_name, MAX_RENAME_BYTES)
+        i += 1u64
+    }
+    seal_checksum(move b)
+}
+
+/// Decodes `StackedPhotosData`.
+pub fn decode_stacked(raw: [u8]) -> Option<StackedPhotosData> {
+    let .Some((r0, bl)) = open_item(raw, 4u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let n: u64 = rd_u8(mut r, body).to_u64()
+    if n > MAX_STACKED_PHOTOS_HARD { return .None }
+    let items: Vec<StackedPhotoEntry> = Vec.with_capacity<StackedPhotoEntry>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let aged: bool = rd_bool(mut r, body)
+        let p: PhotographData = rd_photo(mut r, body)
+        let cn: str = rd_str(mut r, body, MAX_RENAME_BYTES)
+        if r.failed { return .None }
+        items.push(StackedPhotoEntry { aged: aged, photo: p, custom_name: cn })
+        i += 1u64
+    }
+    if r.failed || r.pos != bl { .None } else { .Some(StackedPhotosData { items: move items }) }
+}
+
+/// Encodes `ChromaticSheetData`.
+pub fn encode_chromatic(d: ChromaticSheetData) -> Vec<u8> {
+    let n: u64 = if d.layers.len() > 3u64 { 3u64 } else { d.layers.len() }
+    let b: std.bytes.Bytes = begin_item(5u8, 32u64 + n * 128u64)
+    b.push_byte(n.to_u8())
+    let i: u64 = 0u64
+    while i < n {
+        wr_frame(mut b, d.layers[i])
+        i += 1u64
+    }
+    seal_checksum(move b)
+}
+
+/// Decodes `ChromaticSheetData`.
+pub fn decode_chromatic(raw: [u8]) -> Option<ChromaticSheetData> {
+    let .Some((r0, bl)) = open_item(raw, 5u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let n: u64 = rd_u8(mut r, body).to_u64()
+    if n > 3u64 { return .None }
+    let ls: Vec<Frame> = Vec.with_capacity<Frame>(n)
+    let i: u64 = 0u64
+    while i < n {
+        ls.push(rd_frame(mut r, body))
+        if r.failed { return .None }
+        i += 1u64
+    }
+    if r.failed || r.pos != bl { .None } else { .Some(ChromaticSheetData { layers: move ls }) }
+}
+
+/// Encodes `AlbumData`.
+pub fn encode_album(d: AlbumData) -> Vec<u8> {
+    let n: u64 = if d.pages.len() > MAX_ALBUM_PAGES { MAX_ALBUM_PAGES } else { d.pages.len() }
+    let b: std.bytes.Bytes = begin_item(6u8, 64u64 + n * 64u64)
+    b.push_byte(n.to_u8())
+    let i: u64 = 0u64
+    while i < n {
+        wr_album_page(mut b, d.pages[i])
+        i += 1u64
+    }
+    seal_checksum(move b)
+}
+
+/// Decodes `AlbumData` (pads to `MAX_ALBUM_PAGES` in memory).
+pub fn decode_album(raw: [u8]) -> Option<AlbumData> {
+    let .Some((r0, bl)) = open_item(raw, 6u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let n: u64 = rd_u8(mut r, body).to_u64()
+    if n > MAX_ALBUM_PAGES { return .None }
+    let ps: Vec<AlbumPage> = Vec.with_capacity<AlbumPage>(MAX_ALBUM_PAGES)
+    let i: u64 = 0u64
+    while i < n {
+        ps.push(rd_album_page(mut r, body))
+        if r.failed { return .None }
+        i += 1u64
+    }
+    if r.failed || r.pos != bl { return .None }
+    while ps.len() < MAX_ALBUM_PAGES {
+        ps.push(AlbumPage.empty())
+    }
+    .Some(AlbumData { pages: move ps })
+}
+
+/// Encodes `SignedAlbumData`.
+pub fn encode_signed_album(d: SignedAlbumData) -> Vec<u8> {
+    let n: u64 = if d.pages.len() > MAX_ALBUM_PAGES { MAX_ALBUM_PAGES } else { d.pages.len() }
+    let b: std.bytes.Bytes = begin_item(7u8, 128u64 + n * 64u64)
+    wr_str(mut b, d.title, MAX_ALBUM_TITLE_BYTES)
+    wr_str(mut b, d.author, 64u64)
+    b.push_byte(n.to_u8())
+    let i: u64 = 0u64
+    while i < n {
+        wr_album_page(mut b, d.pages[i])
+        i += 1u64
+    }
+    seal_checksum(move b)
+}
+
+/// Decodes `SignedAlbumData`.
+pub fn decode_signed_album(raw: [u8]) -> Option<SignedAlbumData> {
+    let .Some((r0, bl)) = open_item(raw, 7u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let title: str = rd_str(mut r, body, MAX_ALBUM_TITLE_BYTES)
+    let author: str = rd_str(mut r, body, 64u64)
+    let n: u64 = rd_u8(mut r, body).to_u64()
+    if n > MAX_ALBUM_PAGES { return .None }
+    let ps: Vec<AlbumPage> = Vec.with_capacity<AlbumPage>(n)
+    let i: u64 = 0u64
+    while i < n {
+        ps.push(rd_album_page(mut r, body))
+        if r.failed { return .None }
+        i += 1u64
+    }
+    if r.failed || r.pos != bl { return .None }
+    .Some(SignedAlbumData { title: title, author: author, pages: move ps })
+}
+
+/// Encodes `ProjectorData`.
+pub fn encode_projector(d: ProjectorData) -> Vec<u8> {
+    let b: std.bytes.Bytes = begin_item(8u8, 64u64)
+    b.push_byte(match d.mode { .Dithered => 0u8, .Clean => 1u8 })
+    wr_str(mut b, d.error_code, 64u64)
+    seal_checksum(move b)
+}
+
+/// Decodes `ProjectorData`.
+pub fn decode_projector(raw: [u8]) -> Option<ProjectorData> {
+    let .Some((r0, bl)) = open_item(raw, 8u8) else { return .None }
+    let r: BinReader = r0
+    let body: [u8] = raw[0u64..bl]
+    let mb: u8 = rd_u8(mut r, body)
+    let ec: str = rd_str(mut r, body, 64u64)
+    if r.failed || mb > 1u8 || r.pos != bl { return .None }
+    .Some(ProjectorData { mode: if mb == 1u8 { .Clean } else { .Dithered }, error_code: ec })
+}
+
+// ---------------------------------------------------------------------------
+// `ExposureData` RLE-compressed blob codec (save & chunked net)
+// ---------------------------------------------------------------------------
+
+/// Encodes `ExposureData` as a checksummed RLE-compressed blob (`<= MAX_RLE_BYTES + 256`).
+pub fn encode_exposure_data(d: ExposureData) -> Option<Vec<u8>> {
+    let count: u64 = d.width.to_u64() * d.height.to_u64()
+    if d.width == 0u32 || d.height == 0u32 || d.width > MAX_EXPOSURE_DIM || d.height > MAX_EXPOSURE_DIM || d.pixels.len() != count {
+        return .None
+    }
+    let rle: Vec<u8> = rle_encode(d.pixels.view_of())
+    if rle.len() > MAX_RLE_BYTES { return .None }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rle.len() + 128u64)
+    b.push_u32_le(MAGIC_EXPD)
+    b.push_byte(CODEC_VER)
+    b.push_u32_le(d.width)
+    b.push_u32_le(d.height)
+    wr_str(mut b, d.palette_id, 128u64)
+    b.push_byte(exposure_type_to_u8(d.tag.exp_type))
+    wr_str(mut b, d.tag.creator, 64u64)
+    b.push_u64_le(d.tag.creator_uuid_hi)
+    b.push_u64_le(d.tag.creator_uuid_lo)
+    b.push_u64_le(d.tag.unix_time)
+    let tf: u8 = (if d.tag.was_printed { 1u8 } else { 0u8 })
+        | (if d.tag.loaded { 2u8 } else { 0u8 })
+        | (if d.tag.projected { 4u8 } else { 0u8 })
+        | (if d.tag.chromatic { 8u8 } else { 0u8 })
+    b.push_byte(tf)
+    wr_bytes(mut b, rle.view_of())
+    .Some(seal_checksum(move b))
+}
+
+/// Decodes and validates a checksummed RLE-compressed `ExposureData` blob.
+pub fn decode_exposure_data(raw: [u8]) -> Option<ExposureData> {
+    if raw.len() > MAX_RLE_BYTES + 512u64 { return .None }
+    let .Some(bl) = verify_checksum(raw) else { return .None }
+    let body: [u8] = raw[0u64..bl]
+    let r: BinReader = BinReader.new()
+    let m: u32 = rd_u32(mut r, body)
+    let v: u8 = rd_u8(mut r, body)
+    if r.failed || m != MAGIC_EXPD || v != CODEC_VER { return .None }
+    let w: u32 = rd_u32(mut r, body)
+    let h: u32 = rd_u32(mut r, body)
+    if w == 0u32 || h == 0u32 || w > MAX_EXPOSURE_DIM || h > MAX_EXPOSURE_DIM { return .None }
+    let pid: str = rd_str(mut r, body, 128u64)
+    let .Some(et) = exposure_type_from_u8(rd_u8(mut r, body)) else { return .None }
+    let creator: str = rd_str(mut r, body, 64u64)
+    let uhi: u64 = rd_u64(mut r, body)
+    let ulo: u64 = rd_u64(mut r, body)
+    let ut: u64 = rd_u64(mut r, body)
+    let tf: u8 = rd_u8(mut r, body)
+    if (tf & 0xF0u8) != 0u8 { return .None }
+    let rle: Vec<u8> = rd_bytes(mut r, body, MAX_RLE_BYTES)
+    if r.failed || r.pos != bl { return .None }
+    let expected: u64 = w.to_u64() * h.to_u64()
+    let .Some(pixels) = rle_decode_exact(rle.view_of(), expected) else { return .None }
+    .Some(ExposureData {
+        width: w, height: h, pixels: move pixels,
+        palette_id: if pid.is_empty() { PALETTE_ID_MAP_COLORS_PLUS } else { pid },
+        tag: ExposureTag {
+            exp_type: et, creator: creator,
+            creator_uuid_hi: uhi, creator_uuid_lo: ulo, unix_time: ut,
+            was_printed: (tf & 1u8) != 0u8,
+            loaded: (tf & 2u8) != 0u8,
+            projected: (tf & 4u8) != 0u8,
+            chromatic: (tf & 8u8) != 0u8,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// World save blob (`SAVE_KEY_WORLD`)
+// ---------------------------------------------------------------------------
+
+/// One exported `(old_meta_id, mcp1_bytes)` entry persisted with world state.
+@derive(Eq)
+pub struct SavedMetaEntry {
+    /// Session `meta_id` referenced by saved `LightroomState` or `CameraStandRecord` stacks.
+    pub old_id: u32
+    /// Exported canonical `MCP1` bytes.
+    pub mcp1: Vec<u8>
+}
+
+/// Decoded snapshot of `SAVE_KEY_WORLD`.
+pub struct WorldSaveSnapshot {
+    /// Monotonic counter for camera IDs, exposure IDs, and entity UIDs.
+    pub next_uid: u64
+    /// Saved lightrooms.
+    pub lightrooms: Vec<LightroomState>
+    /// Active temporary flash blocks.
+    pub flashes: Vec<FlashEntry>
+    /// Placed photograph frames.
+    pub frames: Vec<PhotoFrameRecord>
+    /// Placed camera stands.
+    pub stands: Vec<CameraStandRecord>
+    /// Recent frame history.
+    pub history: Vec<FrameHistoryEntry>
+    /// Index of saved exposure IDs (each stored in its own `save_key_for_exposure(id)` blob).
+    pub exposure_ids: Vec<str>
+    /// Exported `MCP1` patches for reload-safe `meta_id` remapping.
+    pub meta_entries: Vec<SavedMetaEntry>
+}
+
+/// Encodes a `PhotoFrameRecord` (shared by world save and S2C sync).
+pub fn wr_photo_frame(mut b: std.bytes.Bytes, f: PhotoFrameRecord) {
+    b.push_u64_le(f.uid)
+    wr_i32(mut b, f.dim)
+    wr_i32(mut b, f.x)
+    wr_i32(mut b, f.y)
+    wr_i32(mut b, f.z)
+    b.push_byte(f.facing)
+    wr_bool(mut b, f.is_glass)
+    b.push_byte(f.size)
+    b.push_byte(f.rotation)
+    wr_bool(mut b, f.glowing)
+    wr_bool(mut b, f.has_photo)
+    if f.has_photo {
+        wr_bool(mut b, f.photo_aged)
+        wr_photo(mut b, f.photo)
+        wr_str(mut b, f.photo_name, MAX_RENAME_BYTES)
+    }
+}
+
+/// Decodes a `PhotoFrameRecord` (`entity_id` initialized to `ai.ENTITY_NULL`).
+pub fn rd_photo_frame(mut r: BinReader, src: [u8]) -> PhotoFrameRecord {
+    let uid: u64 = rd_u64(mut r, src)
+    let dim: i32 = rd_i32(mut r, src)
+    let x: i32 = rd_i32(mut r, src)
+    let y: i32 = rd_i32(mut r, src)
+    let z: i32 = rd_i32(mut r, src)
+    let facing: u8 = rd_u8(mut r, src)
+    let is_glass: bool = rd_bool(mut r, src)
+    let size: u8 = rd_u8(mut r, src)
+    let rot: u8 = rd_u8(mut r, src)
+    let glowing: bool = rd_bool(mut r, src)
+    let hp: bool = rd_bool(mut r, src)
+    if facing > 5u8 || size > 2u8 || rot > 3u8 { r.failed = true }
+    let aged: bool = if hp { rd_bool(mut r, src) } else { false }
+    let photo: PhotographData = if hp { rd_photo(mut r, src) } else { PhotographData.empty() }
+    let pname: str = if hp { rd_str(mut r, src, MAX_RENAME_BYTES) } else { "" }
+    PhotoFrameRecord {
+        uid: uid, entity_id: ai.ENTITY_NULL,
+        dim: dim, x: x, y: y, z: z,
+        facing: facing, is_glass: is_glass, size: size, rotation: rot,
+        glowing: glowing, has_photo: hp, photo_aged: aged, photo: photo, photo_name: pname,
+    }
+}
+
+/// Encodes a `CameraStandRecord` (shared by world save and S2C sync; omits session-only `operator_id`).
+pub fn wr_camera_stand(mut b: std.bytes.Bytes, s: CameraStandRecord) {
+    b.push_u64_le(s.uid)
+    wr_i32(mut b, s.dim)
+    wr_f64(mut b, s.x)
+    wr_f64(mut b, s.y)
+    wr_f64(mut b, s.z)
+    wr_f32(mut b, s.yaw)
+    wr_f32(mut b, s.pitch)
+    wr_stack(mut b, s.camera)
+    b.push_u64_le(s.owner_uuid_hi)
+    b.push_u64_le(s.owner_uuid_lo)
+    b.push_u32_le(s.cooldown)
+    wr_bool(mut b, s.malfunctioned)
+    wr_bool(mut b, s.last_powered)
+}
+
+/// Decodes a `CameraStandRecord` (`entity_id` initialized to `ai.ENTITY_NULL`, `operator_id = 0`).
+pub fn rd_camera_stand(mut r: BinReader, src: [u8]) -> CameraStandRecord {
+    let uid: u64 = rd_u64(mut r, src)
+    let dim: i32 = rd_i32(mut r, src)
+    let x: f64 = rd_f64(mut r, src)
+    let y: f64 = rd_f64(mut r, src)
+    let z: f64 = rd_f64(mut r, src)
+    let yaw: f32 = rd_f32(mut r, src)
+    let pitch: f32 = rd_f32(mut r, src)
+    let cam: StoredStack = rd_stack(mut r, src)
+    let ohi: u64 = rd_u64(mut r, src)
+    let olo: u64 = rd_u64(mut r, src)
+    let cd: u32 = rd_u32(mut r, src)
+    let malf: bool = rd_bool(mut r, src)
+    let lp: bool = rd_bool(mut r, src)
+    CameraStandRecord {
+        uid: uid, entity_id: ai.ENTITY_NULL,
+        dim: dim, x: x, y: y, z: z, yaw: yaw, pitch: pitch,
+        camera: cam, owner_uuid_hi: ohi, owner_uuid_lo: olo,
+        cooldown: cd, malfunctioned: malf, last_powered: lp,
+        operator_id: 0u32, hurt_ticks: 0u16, damage: 0.0f32,
+    }
+}
+
+/// Encodes `WorldSaveSnapshot` with trailing `xxh64` checksum.
+pub fn encode_world_save(snap: WorldSaveSnapshot) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_u32_le(MAGIC_EXPW)
+    b.push_byte(CODEC_VER)
+    b.push_u64_le(snap.next_uid)
+
+    b.push_u32_le(snap.lightrooms.len().to_u32())
+    let i: u64 = 0u64
+    while i < snap.lightrooms.len() {
+        let lr: LightroomState = snap.lightrooms[i]
+        wr_i32(mut b, lr.dim)
+        wr_i32(mut b, lr.x)
+        wr_i32(mut b, lr.y)
+        wr_i32(mut b, lr.z)
+        b.push_byte(lr.facing)
+        wr_bool(mut b, lr.printing)
+        wr_bool(mut b, lr.refracted)
+        b.push_u16_le(lr.selected_frame)
+        b.push_u32_le(lr.progress)
+        b.push_u32_le(lr.print_time)
+        b.push_u32_le(lr.stored_xp)
+        wr_bool(mut b, lr.advance_frame)
+        b.push_byte(match lr.mode { .Regular => 0u8, .Chromatic => 1u8 })
+        let s: u64 = 0u64
+        while s < LR_SLOTS {
+            wr_stack(mut b, lr.slots[s])
+            s += 1u64
+        }
+        i += 1u64
+    }
+
+    b.push_u32_le(snap.flashes.len().to_u32())
+    i = 0u64
+    while i < snap.flashes.len() {
+        let fl: FlashEntry = snap.flashes[i]
+        wr_i32(mut b, fl.dim)
+        wr_i32(mut b, fl.x)
+        wr_i32(mut b, fl.y)
+        wr_i32(mut b, fl.z)
+        b.push_u64_le(fl.expire_tick)
+        wr_bool(mut b, fl.waterlogged)
+        i += 1u64
+    }
+
+    b.push_u32_le(snap.frames.len().to_u32())
+    i = 0u64
+    while i < snap.frames.len() {
+        wr_photo_frame(mut b, snap.frames[i])
+        i += 1u64
+    }
+
+    b.push_u32_le(snap.stands.len().to_u32())
+    i = 0u64
+    while i < snap.stands.len() {
+        wr_camera_stand(mut b, snap.stands[i])
+        i += 1u64
+    }
+
+    let hn: u64 = if snap.history.len() > MAX_FRAME_HISTORY { MAX_FRAME_HISTORY } else { snap.history.len() }
+    b.push_u32_le(hn.to_u32())
+    i = 0u64
+    while i < hn {
+        b.push_u64_le(snap.history[i].uuid_hi)
+        b.push_u64_le(snap.history[i].uuid_lo)
+        wr_str(mut b, snap.history[i].player_name, 64u64)
+        wr_frame(mut b, snap.history[i].frame)
+        i += 1u64
+    }
+
+    let en: u64 = if snap.exposure_ids.len() > MAX_EXPOSURE_INDEX { MAX_EXPOSURE_INDEX } else { snap.exposure_ids.len() }
+    b.push_u32_le(en.to_u32())
+    i = 0u64
+    while i < en {
+        wr_str(mut b, snap.exposure_ids[i], MAX_EXPOSURE_ID_BYTES)
+        i += 1u64
+    }
+
+    b.push_u32_le(snap.meta_entries.len().to_u32())
+    i = 0u64
+    while i < snap.meta_entries.len() {
+        b.push_u32_le(snap.meta_entries[i].old_id)
+        wr_bytes(mut b, snap.meta_entries[i].mcp1.view_of())
+        i += 1u64
+    }
+
+    seal_checksum(move b)
+}
+
+/// Decodes and validates a `WorldSaveSnapshot` (fails closed on any truncation, corruption, or overflow).
+pub fn decode_world_save(raw: [u8]) -> Option<WorldSaveSnapshot> {
+    if raw.len() > MAX_WORLD_SAVE_BYTES { return .None }
+    let .Some(bl) = verify_checksum(raw) else { return .None }
+    let body: [u8] = raw[0u64..bl]
+    let r: BinReader = BinReader.new()
+    let m: u32 = rd_u32(mut r, body)
+    let v: u8 = rd_u8(mut r, body)
+    if r.failed || m != MAGIC_EXPW || v != CODEC_VER { return .None }
+    let next_uid: u64 = rd_u64(mut r, body)
+
+    let lr_n: u64 = rd_u32(mut r, body).to_u64()
+    if lr_n > MAX_SAVED_RECORDS { return .None }
+    let lrs: Vec<LightroomState> = Vec.with_capacity<LightroomState>(lr_n)
+    let i: u64 = 0u64
+    while i < lr_n {
+        let dim: i32 = rd_i32(mut r, body)
+        let x: i32 = rd_i32(mut r, body)
+        let y: i32 = rd_i32(mut r, body)
+        let z: i32 = rd_i32(mut r, body)
+        let facing: u8 = rd_u8(mut r, body)
+        let printing: bool = rd_bool(mut r, body)
+        let refracted: bool = rd_bool(mut r, body)
+        let sel: u16 = rd_u16(mut r, body)
+        let prog: u32 = rd_u32(mut r, body)
+        let pt: u32 = rd_u32(mut r, body)
+        let xp: u32 = rd_u32(mut r, body)
+        let adv: bool = rd_bool(mut r, body)
+        let mb: u8 = rd_u8(mut r, body)
+        if facing > 3u8 || mb > 1u8 { return .None }
+        let slots: [StoredStack; 7] = [StoredStack.empty(); 7]
+        let s: u64 = 0u64
+        while s < LR_SLOTS {
+            slots[s] = rd_stack(mut r, body)
+            s += 1u64
+        }
+        if r.failed { return .None }
+        lrs.push(LightroomState {
+            dim: dim, x: x, y: y, z: z, facing: facing,
+            printing: printing, refracted: refracted, selected_frame: sel,
+            progress: prog, print_time: pt, stored_xp: xp, advance_frame: adv,
+            mode: if mb == 1u8 { .Chromatic } else { .Regular },
+            last_player_id: 0u32, slots: slots,
+        })
+        i += 1u64
+    }
+
+    let fl_n: u64 = rd_u32(mut r, body).to_u64()
+    if fl_n > MAX_SAVED_RECORDS { return .None }
+    let fls: Vec<FlashEntry> = Vec.with_capacity<FlashEntry>(fl_n)
+    i = 0u64
+    while i < fl_n {
+        let dim: i32 = rd_i32(mut r, body)
+        let x: i32 = rd_i32(mut r, body)
+        let y: i32 = rd_i32(mut r, body)
+        let z: i32 = rd_i32(mut r, body)
+        let ex: u64 = rd_u64(mut r, body)
+        let wl: bool = rd_bool(mut r, body)
+        if r.failed { return .None }
+        fls.push(FlashEntry { dim: dim, x: x, y: y, z: z, expire_tick: ex, waterlogged: wl })
+        i += 1u64
+    }
+
+    let fr_n: u64 = rd_u32(mut r, body).to_u64()
+    if fr_n > MAX_SAVED_RECORDS { return .None }
+    let frs: Vec<PhotoFrameRecord> = Vec.with_capacity<PhotoFrameRecord>(fr_n)
+    i = 0u64
+    while i < fr_n {
+        frs.push(rd_photo_frame(mut r, body))
+        if r.failed { return .None }
+        i += 1u64
+    }
+
+    let st_n: u64 = rd_u32(mut r, body).to_u64()
+    if st_n > MAX_SAVED_RECORDS { return .None }
+    let sts: Vec<CameraStandRecord> = Vec.with_capacity<CameraStandRecord>(st_n)
+    i = 0u64
+    while i < st_n {
+        sts.push(rd_camera_stand(mut r, body))
+        if r.failed { return .None }
+        i += 1u64
+    }
+
+    let hn: u64 = rd_u32(mut r, body).to_u64()
+    if hn > MAX_FRAME_HISTORY { return .None }
+    let hist: Vec<FrameHistoryEntry> = Vec.with_capacity<FrameHistoryEntry>(hn)
+    i = 0u64
+    while i < hn {
+        let uhi: u64 = rd_u64(mut r, body)
+        let ulo: u64 = rd_u64(mut r, body)
+        let pn: str = rd_str(mut r, body, 64u64)
+        let fr: Frame = rd_frame(mut r, body)
+        if r.failed { return .None }
+        hist.push(FrameHistoryEntry { uuid_hi: uhi, uuid_lo: ulo, player_name: pn, frame: fr })
+        i += 1u64
+    }
+
+    let en: u64 = rd_u32(mut r, body).to_u64()
+    if en > MAX_EXPOSURE_INDEX { return .None }
+    let eids: Vec<str> = Vec.with_capacity<str>(en)
+    i = 0u64
+    while i < en {
+        let eid: str = rd_str(mut r, body, MAX_EXPOSURE_ID_BYTES)
+        if r.failed || !is_safe_exposure_id(eid) { return .None }
+        eids.push(eid)
+        i += 1u64
+    }
+
+    let mn: u64 = rd_u32(mut r, body).to_u64()
+    if mn > MAX_SAVED_RECORDS { return .None }
+    let metas: Vec<SavedMetaEntry> = Vec.with_capacity<SavedMetaEntry>(mn)
+    i = 0u64
+    while i < mn {
+        let oid: u32 = rd_u32(mut r, body)
+        let mp: Vec<u8> = rd_bytes(mut r, body, MAX_MCP1_BYTES)
+        if r.failed { return .None }
+        metas.push(SavedMetaEntry { old_id: oid, mcp1: move mp })
+        i += 1u64
+    }
+
+    if r.failed || r.pos != bl { return .None }
+    .Some(WorldSaveSnapshot {
+        next_uid: if next_uid == 0u64 { 1u64 } else { next_uid },
+        lightrooms: move lrs,
+        flashes: move fls,
+        frames: move frs,
+        stands: move sts,
+        history: move hist,
+        exposure_ids: move eids,
+        meta_entries: move metas,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla `minecraft:potion_contents` NBT & `custom_model_data` SNBT helpers
+// ---------------------------------------------------------------------------
+
+/// Developing potion kind identified from `minecraft:potion_contents`.
+@derive(Copy, Eq)
+pub enum PotionKind {
+    /// Unknown or non-developing potion.
+    Other
+    /// `minecraft:water` (B&W developing).
+    Water
+    /// `minecraft:awkward` (color developing).
+    Awkward
+    /// `minecraft:thick` (color developing).
+    Thick
+    /// `minecraft:mundane` (color developing).
+    Mundane
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bytes_contain_ascii(hay: [u8], needle: str) -> bool {
+    let nl: u64 = needle.len()
+    if nl == 0u64 || hay.len() < nl { return false }
+    let limit: u64 = hay.len() - nl
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nl {
+            if hay[i + j] != needle.byte(j) { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Classifies a canonical NBT `minecraft:potion_contents` payload (or plain string tag in `SimHost`).
+@budget(max_heap_allocs: 0)
+pub fn classify_potion_payload(raw: [u8]) -> PotionKind {
+    if raw.is_empty() { return .Other }
+    // Check exact `TAG_String` entries inside canonical named-compound NBT (or compact string form):
+    // tag 0x08 + u16be("potion") + u16be(len) + "minecraft:<kind>"
+    // Reject custom_effects-bearing potions only if none of the 4 base potions match.
+    if bytes_contain_ascii(raw, "minecraft:awkward") { return .Awkward }
+    if bytes_contain_ascii(raw, "minecraft:thick") { return .Thick }
+    if bytes_contain_ascii(raw, "minecraft:mundane") { return .Mundane }
+    if bytes_contain_ascii(raw, "minecraft:water") && !bytes_contain_ascii(raw, "minecraft:water_breathing") {
+        return .Water
+    }
+    .Other
+}
+
+/// Builds a `26.4.1` `DataComponentPatch` SNBT string setting `minecraft:custom_model_data`
+/// for `exposure:camera` (`flags: [gold, active, selfie, has_lens, has_flash]`, `colors: [tint_argb]`).
+pub fn camera_cmd_snbt(gold: bool, active: bool, selfie: bool, has_lens: bool, has_flash: bool, tint_argb: u32) -> str {
+    let f0: str = if gold { "1b" } else { "0b" }
+    let f1: str = if active { "1b" } else { "0b" }
+    let f2: str = if selfie { "1b" } else { "0b" }
+    let f3: str = if has_lens { "1b" } else { "0b" }
+    let f4: str = if has_flash { "1b" } else { "0b" }
+    let rgb: u32 = tint_argb & 0x00FF_FFFFu32
+    "{\"minecraft:custom_model_data\":{flags:[$f0,$f1,$f2,$f3,$f4],colors:[$rgb]}}"
+}
+
+/// Builds a `26.4.1` `DataComponentPatch` SNBT string setting `minecraft:custom_model_data` float `0`
+/// (used by `album`, `stacked_photographs`, and `chromatic_sheet` `range_dispatch`).
+pub fn float_cmd_snbt(val: u32) -> str {
+    "{\"minecraft:custom_model_data\":{floats:[${val}.0f]}}"
+}

@@ -1,0 +1,32 @@
+{
+  "parent": "exposure:adventure/lights_up",
+  "criteria": {
+    "shoot_with_flash": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "exposed_paparazzi"
+      }
+    }
+  },
+  "display": {
+    "frame": "task",
+    "hidden": true,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "minecraft:jack_o_lantern"
+    },
+    "title": {
+      "translate": "advancement.exposure.exposed_paparazzi.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.exposed_paparazzi.description"
+    }
+  },
+  "requirements": [
+    [
+      "shoot_with_flash"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

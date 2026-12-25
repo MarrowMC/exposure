@@ -1,0 +1,238 @@
+namespace exposure
+
+// Pure-Blood command parser and permission/security validator for `/exposure` and `/shader`.
+//
+// Permission levels (strictly enforced in `on_command_exec` regardless of Brigadier):
+// - `/exposure config`: `0` (client config screen)
+// - `/exposure show|load|expose|palette|debug`: `2`
+// - `/exposure export`: `3` (matches upstream `ExportCommand`)
+// - `/shader apply|remove`: `2`
+
+/// Parsed, validated command action.
+@derive(Eq)
+pub enum ParsedCommand {
+    /// Not an Exposure command.
+    Ignore
+    /// Permission denied (carries required level).
+    Denied { pub required: u8 }
+    /// Invalid syntax or rejected unsafe argument (carries user-facing message).
+    Error { pub message: str }
+    /// `/exposure config`
+    OpenConfig
+    /// `/exposure show latest [player] [negative]`
+    ShowLatest { pub target_name: str, pub negative: bool }
+    /// `/exposure show id <id> [negative]`
+    ShowId { pub id: str, pub negative: bool }
+    /// `/exposure show texture <path> [negative]`
+    ShowTexture { pub path: str, pub negative: bool }
+    /// `/exposure load <relative_png_path>` (strictly relative under `<gameDir>/config/exposure/`).
+    LoadPng { pub rel_path: str }
+    /// `/exposure expose [props]` (blocked on `GAP-EXP-01` framebuffer readback).
+    Expose { pub props: str }
+    /// `/exposure export id <id> [size] [look]` (blocked on `GAP-EXP-04` sandboxed file write).
+    ExportId { pub id: str, pub size: u32, pub look: ExportLook }
+    /// `/exposure export all [size] [look]` (blocked on `GAP-EXP-04`).
+    ExportAll { pub size: u32, pub look: ExportLook }
+    /// `/exposure export stop`
+    ExportStop
+    /// `/exposure palette list`
+    PaletteList
+    /// `/exposure palette export <palette> json|png <file_path>` (blocked on `GAP-EXP-04`).
+    PaletteExport { pub palette_id: str, pub as_png: bool, pub rel_path: str }
+    /// `/exposure debug clear_rendering_cache`
+    DebugClearCache
+    /// `/exposure debug highlight_entities_in_frame`
+    DebugHighlightEntities
+    /// `/exposure debug expose_rgb`
+    DebugExposeRgb
+    /// `/exposure debug chromatic_from_last_three_exposures`
+    DebugChromaticLastThree
+    /// `/exposure debug develop_film_in_hand [keep_original]`
+    DebugDevelopFilm { pub replace_original: bool }
+    /// `/shader apply <target> <shader_location>`
+    ShaderApply { pub target: str, pub shader: str }
+    /// `/shader remove <target>`
+    ShaderRemove { pub target: str }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t: str = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == '"' && t.byte(t.len() - 1u64) == '"' {
+        t[1u64..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1u64 }
+        if i >= n { break }
+        if s.byte(i) == '"' {
+            let start: u64 = i + 1u64
+            i += 1u64
+            while i < n && s.byte(i) != '"' { i += 1u64 }
+            if s.is_char_boundary(start) && s.is_char_boundary(i) {
+                out.push(s[start..i].clone())
+            }
+            if i < n { i += 1u64 }
+        } else {
+            let start: u64 = i
+            while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1u64 }
+            if s.is_char_boundary(start) && s.is_char_boundary(i) {
+                out.push(s[start..i].clone())
+            }
+        }
+        if out.len() >= 16u64 { break }
+    }
+    out
+}
+
+/// Parses an export size multiplier (`"x1"`..`"x10"` or `"1"`..`"10"`).
+pub fn parse_export_size(s: str) -> Option<u32> {
+    let t: str = if s.starts_with("x") || s.starts_with("X") { s[1u64..s.len()].clone() } else { s.clone() }
+    let v: u64 = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v < 1u64 || v > 10u64 { .None } else { .Some(v.to_u32()) }
+}
+
+/// Parses and permission-checks a raw command line (with or without leading `/`).
+pub fn parse_command(raw: str, perm_level: u8) -> ParsedCommand {
+    let t0: str = raw.trim()
+    if t0.is_empty() || t0.len() > 1024u64 { return .Ignore }
+    let line: str = if t0.byte(0u64) == '/' { t0[1u64..t0.len()].clone() } else { t0 }
+    let args: Vec<str> = split_ws(line)
+    if args.is_empty() { return .Ignore }
+
+    if args[0u64] == "shader" {
+        if perm_level < 2u8 { return .Denied { required: 2u8 } }
+        if args.len() < 3u64 { return .Error { message: "Usage: /shader apply <target> <shader> | /shader remove <target>" } }
+        if args[1u64] == "apply" {
+            if args.len() != 4u64 { return .Error { message: "Usage: /shader apply <target> <shader_location>" } }
+            return .ShaderApply { target: args[2u64].clone(), shader: args[3u64].clone() }
+        }
+        if args[1u64] == "remove" {
+            if args.len() != 3u64 { return .Error { message: "Usage: /shader remove <target>" } }
+            return .ShaderRemove { target: args[2u64].clone() }
+        }
+        return .Error { message: "Unknown /shader subcommand." }
+    }
+
+    if args[0u64] != "exposure" { return .Ignore }
+    if args.len() < 2u64 {
+        return .Error { message: "Usage: /exposure <config|show|load|expose|export|palette|debug>" }
+    }
+    let sub: str = args[1u64].clone()
+    if sub == "config" {
+        return .OpenConfig
+    }
+    if sub == "export" {
+        if perm_level < 3u8 { return .Denied { required: 3u8 } }
+        if args.len() < 3u64 { return .Error { message: "Usage: /exposure export <id|all|stop>" } }
+        if args[2u64] == "stop" { return .ExportStop }
+        if args[2u64] == "all" {
+            let sz: u32 = if args.len() >= 4u64 {
+                match parse_export_size(args[3u64]) { .Some(v) => v, .None => return .Error { message: "Invalid export size (use 1..10 or x1..x10)." } }
+            } else { 2u32 }
+            let lk: ExportLook = if args.len() >= 5u64 {
+                match parse_export_look(args[4u64]) { .Some(v) => v, .None => return .Error { message: "Invalid look (regular, aged, negative, negative_film)." } }
+            } else { .Regular }
+            return .ExportAll { size: sz, look: lk }
+        }
+        if args[2u64] == "id" {
+            if args.len() < 4u64 { return .Error { message: "Usage: /exposure export id <id> [size] [look]" } }
+            let id: str = strip_quotes(args[3u64])
+            if !is_safe_exposure_id(id) { return .Error { message: "Invalid exposure ID." } }
+            let sz: u32 = if args.len() >= 5u64 {
+                match parse_export_size(args[4u64]) { .Some(v) => v, .None => return .Error { message: "Invalid export size (use 1..10 or x1..x10)." } }
+            } else { 2u32 }
+            let lk: ExportLook = if args.len() >= 6u64 {
+                match parse_export_look(args[5u64]) { .Some(v) => v, .None => return .Error { message: "Invalid look (regular, aged, negative, negative_film)." } }
+            } else { .Regular }
+            return .ExportId { id: id, size: sz, look: lk }
+        }
+        return .Error { message: "Usage: /exposure export <id|all|stop>" }
+    }
+
+    if perm_level < 2u8 { return .Denied { required: 2u8 } }
+
+    if sub == "show" {
+        if args.len() < 3u64 { return .Error { message: "Usage: /exposure show <latest|id|texture>" } }
+        if args[2u64] == "latest" {
+            if args.len() == 3u64 { return .ShowLatest { target_name: "", negative: false } }
+            if args.len() == 4u64 && args[3u64] == "negative" { return .ShowLatest { target_name: "", negative: true } }
+            let neg: bool = args.len() >= 5u64 && args[4u64] == "negative"
+            return .ShowLatest { target_name: args[3u64].clone(), negative: neg }
+        }
+        if args[2u64] == "id" && args.len() >= 4u64 {
+            let id: str = strip_quotes(args[3u64])
+            if !is_safe_exposure_id(id) { return .Error { message: "Invalid exposure ID." } }
+            let neg: bool = args.len() >= 5u64 && args[4u64] == "negative"
+            return .ShowId { id: id, negative: neg }
+        }
+        if args[2u64] == "texture" && args.len() >= 4u64 {
+            let p: str = strip_quotes(args[3u64])
+            if resloc_to_asset_path(p).is_none() || !p.ends_with(".png") {
+                return .Error { message: "Invalid texture resource location (expected ns:textures/...png)." }
+            }
+            let neg: bool = args.len() >= 5u64 && args[4u64] == "negative"
+            return .ShowTexture { path: p, negative: neg }
+        }
+        return .Error { message: "Usage: /exposure show <latest|id|texture>" }
+    }
+
+    if sub == "load" {
+        if args.len() < 3u64 { return .Error { message: "Usage: /exposure load <relative_file.png>" } }
+        let p: str = strip_quotes(args[2u64])
+        if looks_like_url(p) {
+            return .Error { message: "External URLs are disabled for security. Place a PNG in config/exposure/." }
+        }
+        if !is_safe_relative_png_path(p) {
+            return .Error { message: "Invalid PNG path. Use a relative .png path inside config/exposure/ (no '..' or backslashes)." }
+        }
+        return .LoadPng { rel_path: p }
+    }
+
+    if sub == "expose" {
+        let props: str = if args.len() >= 3u64 { args[2u64].clone() } else { "" }
+        return .Expose { props: props }
+    }
+
+    if sub == "palette" {
+        if args.len() >= 3u64 && args[2u64] == "list" { return .PaletteList }
+        if args.len() == 6u64 && args[2u64] == "export" {
+            let fmt: str = args[4u64].clone()
+            let as_png: bool = if fmt == "png" { true } else if fmt == "json" { false } else {
+                return .Error { message: "Palette export format must be 'json' or 'png'." }
+            }
+            let ext: str = if as_png { ".png" } else { ".json" }
+            let fp: str = strip_quotes(args[5u64])
+            if !is_safe_relative_path(fp, ext) {
+                return .Error { message: "Invalid relative export path." }
+            }
+            return .PaletteExport { palette_id: args[3u64].clone(), as_png: as_png, rel_path: fp }
+        }
+        return .Error { message: "Usage: /exposure palette <list|export <palette> <json|png> <path>>" }
+    }
+
+    if sub == "debug" {
+        if args.len() < 3u64 { return .Error { message: "Usage: /exposure debug <subcommand>" } }
+        let d: str = args[2u64].clone()
+        if d == "clear_rendering_cache" { return .DebugClearCache }
+        if d == "highlight_entities_in_frame" { return .DebugHighlightEntities }
+        if d == "expose_rgb" { return .DebugExposeRgb }
+        if d == "chromatic_from_last_three_exposures" { return .DebugChromaticLastThree }
+        if d == "develop_film_in_hand" {
+            let keep: bool = args.len() >= 4u64 && args[3u64] == "keep_original"
+            return .DebugDevelopFilm { replace_original: !keep }
+        }
+        return .Error { message: "Unknown /exposure debug subcommand." }
+    }
+
+    .Error { message: "Unknown /exposure subcommand." }
+}

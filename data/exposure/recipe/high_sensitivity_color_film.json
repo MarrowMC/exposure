@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "pattern": [
+    "NLL",
+    "IPP",
+    "IKK"
+  ],
+  "key": {
+    "P": "minecraft:prismarine_crystals",
+    "I": "#c:ingots/gold",
+    "K": "minecraft:dried_kelp",
+    "L": "minecraft:lapis_lazuli",
+    "N": "#c:nuggets/gold"
+  },
+  "result": {
+    "id": "exposure:high_sensitivity_color_film",
+    "count": 1
+  }
+}

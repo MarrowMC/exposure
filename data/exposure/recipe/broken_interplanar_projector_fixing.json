@@ -1,0 +1,16 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "exposure:broken_interplanar_projector_fixing",
+  "category": "misc",
+  "pattern": [
+    "BE"
+  ],
+  "key": {
+    "B": "exposure:broken_interplanar_projector",
+    "E": "minecraft:ender_eye"
+  },
+  "result": {
+    "id": "exposure:interplanar_projector",
+    "count": 1
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "parent": "exposure:adventure/splitting_the_photon",
+  "criteria": {
+    "print_chromatic_photograph": {
+      "trigger": "exposure:frame_printed",
+      "conditions": {
+        "tag": "chromatic"
+      }
+    }
+  },
+  "display": {
+    "frame": "task",
+    "hidden": false,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "exposure:chromatic_sheet"
+    },
+    "title": {
+      "translate": "advancement.exposure.complex_composite_compound.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.complex_composite_compound.description"
+    }
+  },
+  "requirements": [
+    [
+      "print_chromatic_photograph"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

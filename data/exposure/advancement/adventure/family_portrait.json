@@ -1,0 +1,26 @@
+{
+  "parent": "exposure:adventure/exposure",
+  "criteria": {
+    "captured_entities": {
+      "trigger": "exposure:frame_exposed",
+      "conditions": {
+        "tag": "family_portrait"
+      }
+    }
+  },
+  "display": {
+    "frame": "task",
+    "hidden": false,
+    "show_toast": true,
+    "announce_to_chat": true,
+    "icon": {
+      "id": "exposure:camera_stand"
+    },
+    "title": {
+      "translate": "advancement.exposure.family_portrait.title"
+    },
+    "description": {
+      "translate": "advancement.exposure.family_portrait.description"
+    }
+  }
+}

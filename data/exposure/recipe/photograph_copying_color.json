@@ -1,0 +1,21 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "exposure:photograph_copying_color",
+  "category": "misc",
+  "pattern": [
+    "QPC",
+    "MYK"
+  ],
+  "key": {
+    "Q": "exposure:photograph",
+    "P": "#exposure:photo_papers",
+    "C": "#exposure:cyan_printing_dyes",
+    "M": "#exposure:magenta_printing_dyes",
+    "Y": "#exposure:yellow_printing_dyes",
+    "K": "#exposure:black_printing_dyes"
+  },
+  "result": {
+    "id": "exposure:photograph",
+    "count": 1
+  }
+}

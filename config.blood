@@ -1,0 +1,383 @@
+namespace exposure
+
+// Complete validated configuration mirroring upstream `Config.java`
+// (`Server`, `Common`, and `Client` sections). Persisted through `marrow.Save.cfg_get`/`cfg_set`.
+// Note: external HTTP(S) URL loading is intentionally omitted (fail-closed) for security.
+
+/// Validated Exposure configuration (Server + Common + Client).
+@derive(Copy, Eq)
+pub struct ExposureConfig {
+    // --- Server: camera ---
+    /// Default camera minimum focal length in mm (default `18`).
+    pub default_focal_min: u16
+    /// Default camera maximum focal length in mm (default `55`).
+    pub default_focal_max: u16
+    /// Allow attacking/breaking while in viewfinder when true (default `true`).
+    pub viewfinder_attacking: bool
+    /// Selfie camera distance in blocks (`0.1..=4.0`, default `1.75`).
+    pub selfie_camera_distance: f32
+    /// Lower camera eye height to waist level in viewfinder (default `false`).
+    pub waist_level_viewfinder: bool
+    /// Right-clicking a camera in an inventory opens attachments (default `true`).
+    pub right_click_attachments_screen: bool
+    /// Right-clicking an attachment onto a camera in inventory hotswaps it (default `true`).
+    pub right_click_hotswap: bool
+    /// Self-timer ticks make nearby mobs look toward the camera (default `true`).
+    pub timer_attracts_mob_attention: bool
+    /// Radius in blocks for self-timer mob attention (`1..=64`, default `16`).
+    pub timer_attention_radius: u32
+
+    // --- Server: camera_stand ---
+    /// Maximum distance in blocks for a player to execute a stand capture (default `100`).
+    pub stand_working_range: u32
+    /// Malfunction stand when triggered with no eligible player in range (default `true`).
+    pub stand_out_of_range_malfunction: bool
+    /// Fall back to another nearby player for stand capture (default `true`).
+    pub stand_fallback_other_players: bool
+    /// Fall back to another nearby player for stand Interplanar Projector capture (default `false`).
+    pub stand_fallback_other_projector: bool
+
+    // --- Server: capture ---
+    /// Default square frame size in pixels (`1..=2048`, default `320`).
+    pub default_frame_size: u32
+    /// Allow Interplanar Projector local PNG projection (default `true`).
+    pub projecting_enabled: bool
+    /// Timeout in ticks for an expected projection/upload (`1..=200`, default `100`).
+    pub projecting_timeout_ticks: u32
+
+    // --- Server: lightroom ---
+    /// Required light level above Lightroom (`0..=15`, default `13`).
+    pub lightroom_light_requirement: u8
+    /// B&W print time in ticks (default `80`).
+    pub print_time_bw: u32
+    /// Color print time in ticks (default `160`).
+    pub print_time_color: u32
+    /// Chromatic-layer print time in ticks (default `120`).
+    pub print_time_chromatic: u32
+    /// XP awarded per B&W print (`0..=99`, default `2`).
+    pub xp_bw: u32
+    /// XP awarded per color print (`0..=99`, default `4`).
+    pub xp_color: u32
+    /// XP awarded per chromatic print (`0..=99`, default `5`).
+    pub xp_chromatic: u32
+
+    // --- Server: photographs / misc / debug ---
+    /// Maximum photographs inside `exposure:stacked_photographs` (`2..=64`, default `16`).
+    pub stacked_photographs_size: u32
+    /// Allow right-clicking a film roll to open `ItemRenameScreen` (default `true`).
+    pub film_roll_easy_renaming: bool
+    /// Increase Interplanar Projector anvil rename limit to 150 (default `true`; gated on `GAP-EXP-08`).
+    pub increase_projector_name_limit: bool
+    /// Expire timed-out expected exposure uploads (default `true`).
+    pub cleanup_timed_out_uploads: bool
+
+    // --- Common ---
+    /// Render enchantment glint on `exposure:signed_album` (default `true`).
+    pub signed_album_glint: bool
+    /// Distinct tint colors for mundane/awkward/thick potions (default `true`; gated on `GAP-EXP-08`).
+    pub different_developing_potion_colors: bool
+    /// Inject Exposure photographs and chromatic film into 5 vanilla chest loot tables (default `true`).
+    pub loot_chests: bool
+
+    // --- Client: ui ---
+    /// Show developing/copying recipe hints in tooltips (default `true`).
+    pub recipe_tooltips_without_jei: bool
+    /// Show camera attachment details in tooltip (default `true`).
+    pub camera_details_tooltip: bool
+    /// Show loaded film frame count in camera tooltip (default `true`).
+    pub camera_film_frames_tooltip: bool
+    /// Show film progress bar on the camera item icon (default `false`).
+    pub camera_shows_film_bar: bool
+    /// Show photographer name in photograph tooltip (default `false`).
+    pub photograph_photographer_tooltip: bool
+    /// Hide crosshair when looking down at a held photograph (default `true`).
+    pub photograph_in_hand_hide_crosshair: bool
+    /// Show usage hint tooltip on camera stand (default `true`).
+    pub camera_stand_tooltip: bool
+    /// Show photo count tooltip on album (default `true`).
+    pub album_show_photos_count: bool
+    /// Album main text color (`0xAARRGGBB`, default `0xFFB59774`).
+    pub album_font_main_argb: u32
+    /// Album secondary text color (`0xAARRGGBB`, default `0xFFEFE4CA`).
+    pub album_font_secondary_argb: u32
+
+    // --- Client: viewfinder ---
+    /// Open camera controls with middle-click while in viewfinder (default `true`).
+    pub viewfinder_middle_click_controls: bool
+    /// Mouse sensitivity scaling influence when zoomed (`0.0..=1.0`, default `0.75`).
+    pub viewfinder_zoom_sensitivity: f32
+    /// Viewfinder letterbox matte color (`0xAARRGGBB`, default `0xFA1F1D1B`).
+    pub viewfinder_bg_argb: u32
+    /// Viewfinder primary label color (`0xAARRGGBB`, default `0xFF2B2622`).
+    pub viewfinder_font_main_argb: u32
+    /// Viewfinder secondary label color (`0xAARRGGBB`, default `0xFF7A736C`).
+    pub viewfinder_font_secondary_argb: u32
+    /// Hide vanilla HUD while looking through viewfinder (default `true`).
+    pub hide_hud_in_viewfinder: bool
+    /// Viewfinder status icon X offset (`-999..=999`, default `0`).
+    pub viewfinder_status_offset_x: i32
+    /// Viewfinder status icon Y offset (`-999..=999`, default `0`).
+    pub viewfinder_status_offset_y: i32
+
+    // --- Client: capture ---
+    /// Keep active post-effect shader when closing viewfinder (default `false`).
+    pub keep_post_effect: bool
+    /// Delay in ticks between firing flash and capturing (`1..=8`, default `4`).
+    pub flash_capture_delay_ticks: u32
+
+    // --- Client: render ---
+    /// Snap photograph frame pixels (default `false`).
+    pub pixel_perfect_photo_frame: bool
+    /// Render photographs like maps inside vanilla item frames (default `false`; gated on `GAP-EXP-06`).
+    pub photograph_renders_in_item_frame: bool
+    /// Pixelate projected photographs authored by other players (default `false`).
+    pub censor_projected_by_others: bool
+    /// Pixelate all photographs authored by other players (default `false`).
+    pub censor_all_by_others: bool
+    /// Photograph frame 3D render culling distance in blocks (`8..=128`, default `64`).
+    pub photo_frame_culling_distance: u32
+    /// Photograph frame image Z offset (`-1.0..=1.0`, default `0.0`).
+    pub photo_frame_image_offset: f32
+
+    // --- Client: export ---
+    /// Auto-export own viewed photographs as PNG (default `true`; gated on `GAP-EXP-04`).
+    pub export_viewed_photographs: bool
+    /// Organize exported PNGs in per-world folders (default `true`).
+    pub export_organize_by_world: bool
+    /// Export PNG scale multiplier (`1..=10`, default `2`).
+    pub export_size_multiplier: u32
+}
+
+/// Returns the default `ExposureConfig` matching upstream `1.9.21`.
+@budget(max_heap_allocs: 0)
+pub fn ExposureConfig.default() -> ExposureConfig {
+    ExposureConfig {
+        default_focal_min: 18u16,
+        default_focal_max: 55u16,
+        viewfinder_attacking: true,
+        selfie_camera_distance: 1.75f32,
+        waist_level_viewfinder: false,
+        right_click_attachments_screen: true,
+        right_click_hotswap: true,
+        timer_attracts_mob_attention: true,
+        timer_attention_radius: 16u32,
+        stand_working_range: 100u32,
+        stand_out_of_range_malfunction: true,
+        stand_fallback_other_players: true,
+        stand_fallback_other_projector: false,
+        default_frame_size: 320u32,
+        projecting_enabled: true,
+        projecting_timeout_ticks: 100u32,
+        lightroom_light_requirement: 13u8,
+        print_time_bw: 80u32,
+        print_time_color: 160u32,
+        print_time_chromatic: 120u32,
+        xp_bw: 2u32,
+        xp_color: 4u32,
+        xp_chromatic: 5u32,
+        stacked_photographs_size: 16u32,
+        film_roll_easy_renaming: true,
+        increase_projector_name_limit: true,
+        cleanup_timed_out_uploads: true,
+        signed_album_glint: true,
+        different_developing_potion_colors: true,
+        loot_chests: true,
+        recipe_tooltips_without_jei: true,
+        camera_details_tooltip: true,
+        camera_film_frames_tooltip: true,
+        camera_shows_film_bar: false,
+        photograph_photographer_tooltip: false,
+        photograph_in_hand_hide_crosshair: true,
+        camera_stand_tooltip: true,
+        album_show_photos_count: true,
+        album_font_main_argb: 0xFFB5_9774u32,
+        album_font_secondary_argb: 0xFFEF_E4CAu32,
+        viewfinder_middle_click_controls: true,
+        viewfinder_zoom_sensitivity: 0.75f32,
+        viewfinder_bg_argb: 0xFA1F_1D1Bu32,
+        viewfinder_font_main_argb: 0xFF2B_2622u32,
+        viewfinder_font_secondary_argb: 0xFF7A_736Cu32,
+        hide_hud_in_viewfinder: true,
+        viewfinder_status_offset_x: 0i32,
+        viewfinder_status_offset_y: 0i32,
+        keep_post_effect: false,
+        flash_capture_delay_ticks: 4u32,
+        pixel_perfect_photo_frame: false,
+        photograph_renders_in_item_frame: false,
+        censor_projected_by_others: false,
+        censor_all_by_others: false,
+        photo_frame_culling_distance: 64u32,
+        photo_frame_image_offset: 0.0f32,
+        export_viewed_photographs: true,
+        export_organize_by_world: true,
+        export_size_multiplier: 2u32,
+    }
+}
+
+priv fn cfg_bool(key: str, def: bool) -> bool needs { marrow.Save } {
+    let fb: str = if def { "true" } else { "false" }
+    let v: str = marrow.Save.cfg_get(key, fb).trim()
+    if v == "true" || v == "1" { true } else if v == "false" || v == "0" { false } else { def }
+}
+
+priv fn cfg_u32(key: str, def: u32, lo: u32, hi: u32) -> u32 needs { marrow.Save } {
+    let fb: str = "$def"
+    let v: str = marrow.Save.cfg_get(key, fb).trim()
+    let parsed: u64 = try { std.num.parse_u64(v)? } catch {
+        std.Malformed { .. } => return def,
+        std.Overflow { .. } => return def,
+    }
+    if parsed < lo.to_u64() { lo } else if parsed > hi.to_u64() { hi } else { parsed.to_u32() }
+}
+
+priv fn cfg_i32(key: str, def: i32, lo: i32, hi: i32) -> i32 needs { marrow.Save } {
+    let fb: str = "$def"
+    let v: str = marrow.Save.cfg_get(key, fb).trim()
+    let parsed: i64 = try { std.num.parse_i64(v)? } catch {
+        std.Malformed { .. } => return def,
+        std.Overflow { .. } => return def,
+    }
+    if parsed < lo.to_i64() { lo } else if parsed > hi.to_i64() { hi } else { parsed.to_i32() }
+}
+
+priv fn cfg_f32(key: str, def: f32, lo: f32, hi: f32) -> f32 needs { marrow.Save } {
+    let fb: str = "$def"
+    let v: str = marrow.Save.cfg_get(key, fb).trim()
+    let parsed: f64 = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => return def }
+    if !std.f64.is_finite(parsed) { return def }
+    let f: f32 = parsed.to_f32()
+    if f < lo { lo } else if f > hi { hi } else { f }
+}
+
+priv fn cfg_argb(key: str, def: u32) -> u32 needs { marrow.Save } {
+    let v: str = marrow.Save.cfg_get(key, format_hex_argb(def)).trim()
+    parse_hex_argb(v) ?? def
+}
+
+/// Loads and validates `ExposureConfig` from `marrow.Save`.
+pub fn config_load() -> ExposureConfig needs { marrow.Save } {
+    let c: ExposureConfig = ExposureConfig.default()
+    let fr_str: str = marrow.Save.cfg_get("exposure.server.default_focal_range", "18-55")
+    if parse_focal_range_str(fr_str) is .Some(fr) {
+        c.default_focal_min = fr.min_mm
+        c.default_focal_max = fr.max_mm
+    }
+    c.viewfinder_attacking = cfg_bool("exposure.server.viewfinder_attacking", c.viewfinder_attacking)
+    c.selfie_camera_distance = cfg_f32("exposure.server.selfie_camera_distance", c.selfie_camera_distance, 0.1f32, 4.0f32)
+    c.waist_level_viewfinder = cfg_bool("exposure.server.waist_level_viewfinder", c.waist_level_viewfinder)
+    c.right_click_attachments_screen = cfg_bool("exposure.server.right_click_attachments_screen", c.right_click_attachments_screen)
+    c.right_click_hotswap = cfg_bool("exposure.server.right_click_hotswap", c.right_click_hotswap)
+    c.timer_attracts_mob_attention = cfg_bool("exposure.server.timer_attracts_mob_attention", c.timer_attracts_mob_attention)
+    c.timer_attention_radius = cfg_u32("exposure.server.timer_attention_radius", c.timer_attention_radius, 1u32, 64u32)
+    c.stand_working_range = cfg_u32("exposure.server.stand_working_range", c.stand_working_range, 1u32, 1024u32)
+    c.stand_out_of_range_malfunction = cfg_bool("exposure.server.stand_out_of_range_malfunction", c.stand_out_of_range_malfunction)
+    c.stand_fallback_other_players = cfg_bool("exposure.server.stand_fallback_other_players", c.stand_fallback_other_players)
+    c.stand_fallback_other_projector = cfg_bool("exposure.server.stand_fallback_other_projector", c.stand_fallback_other_projector)
+    c.default_frame_size = cfg_u32("exposure.server.default_frame_size", c.default_frame_size, 16u32, 2048u32)
+    c.projecting_enabled = cfg_bool("exposure.server.projecting_enabled", c.projecting_enabled)
+    c.projecting_timeout_ticks = cfg_u32("exposure.server.projecting_timeout_ticks", c.projecting_timeout_ticks, 1u32, 200u32)
+    c.lightroom_light_requirement = cfg_u32("exposure.server.lightroom_light_requirement", c.lightroom_light_requirement.to_u32(), 0u32, 15u32).to_u8()
+    c.print_time_bw = cfg_u32("exposure.server.print_time_bw", c.print_time_bw, 1u32, 72000u32)
+    c.print_time_color = cfg_u32("exposure.server.print_time_color", c.print_time_color, 1u32, 72000u32)
+    c.print_time_chromatic = cfg_u32("exposure.server.print_time_chromatic", c.print_time_chromatic, 1u32, 72000u32)
+    c.xp_bw = cfg_u32("exposure.server.xp_bw", c.xp_bw, 0u32, 99u32)
+    c.xp_color = cfg_u32("exposure.server.xp_color", c.xp_color, 0u32, 99u32)
+    c.xp_chromatic = cfg_u32("exposure.server.xp_chromatic", c.xp_chromatic, 0u32, 99u32)
+    c.stacked_photographs_size = cfg_u32("exposure.server.stacked_photographs_size", c.stacked_photographs_size, 2u32, 64u32)
+    c.film_roll_easy_renaming = cfg_bool("exposure.server.film_roll_easy_renaming", c.film_roll_easy_renaming)
+    c.increase_projector_name_limit = cfg_bool("exposure.server.increase_projector_name_limit", c.increase_projector_name_limit)
+    c.cleanup_timed_out_uploads = cfg_bool("exposure.server.cleanup_timed_out_uploads", c.cleanup_timed_out_uploads)
+
+    c.signed_album_glint = cfg_bool("exposure.common.signed_album_glint", c.signed_album_glint)
+    c.different_developing_potion_colors = cfg_bool("exposure.common.different_developing_potion_colors", c.different_developing_potion_colors)
+    c.loot_chests = cfg_bool("exposure.common.loot_chests", c.loot_chests)
+
+    c.recipe_tooltips_without_jei = cfg_bool("exposure.client.recipe_tooltips_without_jei", c.recipe_tooltips_without_jei)
+    c.camera_details_tooltip = cfg_bool("exposure.client.camera_details_tooltip", c.camera_details_tooltip)
+    c.camera_film_frames_tooltip = cfg_bool("exposure.client.camera_film_frames_tooltip", c.camera_film_frames_tooltip)
+    c.camera_shows_film_bar = cfg_bool("exposure.client.camera_shows_film_bar", c.camera_shows_film_bar)
+    c.photograph_photographer_tooltip = cfg_bool("exposure.client.photograph_photographer_tooltip", c.photograph_photographer_tooltip)
+    c.photograph_in_hand_hide_crosshair = cfg_bool("exposure.client.photograph_in_hand_hide_crosshair", c.photograph_in_hand_hide_crosshair)
+    c.camera_stand_tooltip = cfg_bool("exposure.client.camera_stand_tooltip", c.camera_stand_tooltip)
+    c.album_show_photos_count = cfg_bool("exposure.client.album_show_photos_count", c.album_show_photos_count)
+    c.album_font_main_argb = cfg_argb("exposure.client.album_font_main_color", c.album_font_main_argb)
+    c.album_font_secondary_argb = cfg_argb("exposure.client.album_font_secondary_color", c.album_font_secondary_argb)
+    c.viewfinder_middle_click_controls = cfg_bool("exposure.client.viewfinder_middle_click_controls", c.viewfinder_middle_click_controls)
+    c.viewfinder_zoom_sensitivity = cfg_f32("exposure.client.viewfinder_zoom_sensitivity", c.viewfinder_zoom_sensitivity, 0.0f32, 1.0f32)
+    c.viewfinder_bg_argb = cfg_argb("exposure.client.viewfinder_bg_color", c.viewfinder_bg_argb)
+    c.viewfinder_font_main_argb = cfg_argb("exposure.client.viewfinder_font_main_color", c.viewfinder_font_main_argb)
+    c.viewfinder_font_secondary_argb = cfg_argb("exposure.client.viewfinder_font_secondary_color", c.viewfinder_font_secondary_argb)
+    c.hide_hud_in_viewfinder = cfg_bool("exposure.client.hide_hud_in_viewfinder", c.hide_hud_in_viewfinder)
+    c.viewfinder_status_offset_x = cfg_i32("exposure.client.viewfinder_status_offset_x", c.viewfinder_status_offset_x, -999i32, 999i32)
+    c.viewfinder_status_offset_y = cfg_i32("exposure.client.viewfinder_status_offset_y", c.viewfinder_status_offset_y, -999i32, 999i32)
+    c.keep_post_effect = cfg_bool("exposure.client.keep_post_effect", c.keep_post_effect)
+    c.flash_capture_delay_ticks = cfg_u32("exposure.client.flash_capture_delay_ticks", c.flash_capture_delay_ticks, 1u32, 8u32)
+    c.pixel_perfect_photo_frame = cfg_bool("exposure.client.pixel_perfect_photo_frame", c.pixel_perfect_photo_frame)
+    c.photograph_renders_in_item_frame = cfg_bool("exposure.client.photograph_renders_in_item_frame", c.photograph_renders_in_item_frame)
+    c.censor_projected_by_others = cfg_bool("exposure.client.censor_projected_by_others", c.censor_projected_by_others)
+    c.censor_all_by_others = cfg_bool("exposure.client.censor_all_by_others", c.censor_all_by_others)
+    c.photo_frame_culling_distance = cfg_u32("exposure.client.photo_frame_culling_distance", c.photo_frame_culling_distance, 8u32, 128u32)
+    c.photo_frame_image_offset = cfg_f32("exposure.client.photo_frame_image_offset", c.photo_frame_image_offset, -1.0f32, 1.0f32)
+    c.export_viewed_photographs = cfg_bool("exposure.client.export_viewed_photographs", c.export_viewed_photographs)
+    c.export_organize_by_world = cfg_bool("exposure.client.export_organize_by_world", c.export_organize_by_world)
+    c.export_size_multiplier = cfg_u32("exposure.client.export_size_multiplier", c.export_size_multiplier, 1u32, 10u32)
+    c
+}
+
+priv fn set_b(k: str, v: bool) needs { marrow.Save } {
+    marrow.Save.cfg_set(k, if v { "true" } else { "false" })
+}
+
+/// Persists `c` to `marrow.Save` (never writes session-only UI keys).
+pub fn config_save(c: ExposureConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("exposure.server.default_focal_range", "${c.default_focal_min}-${c.default_focal_max}")
+    set_b("exposure.server.viewfinder_attacking", c.viewfinder_attacking)
+    marrow.Save.cfg_set("exposure.server.selfie_camera_distance", "${c.selfie_camera_distance}")
+    set_b("exposure.server.waist_level_viewfinder", c.waist_level_viewfinder)
+    set_b("exposure.server.right_click_attachments_screen", c.right_click_attachments_screen)
+    set_b("exposure.server.right_click_hotswap", c.right_click_hotswap)
+    set_b("exposure.server.timer_attracts_mob_attention", c.timer_attracts_mob_attention)
+    marrow.Save.cfg_set("exposure.server.timer_attention_radius", "${c.timer_attention_radius}")
+    marrow.Save.cfg_set("exposure.server.stand_working_range", "${c.stand_working_range}")
+    set_b("exposure.server.stand_out_of_range_malfunction", c.stand_out_of_range_malfunction)
+    set_b("exposure.server.stand_fallback_other_players", c.stand_fallback_other_players)
+    set_b("exposure.server.stand_fallback_other_projector", c.stand_fallback_other_projector)
+    marrow.Save.cfg_set("exposure.server.default_frame_size", "${c.default_frame_size}")
+    set_b("exposure.server.projecting_enabled", c.projecting_enabled)
+    marrow.Save.cfg_set("exposure.server.projecting_timeout_ticks", "${c.projecting_timeout_ticks}")
+    marrow.Save.cfg_set("exposure.server.lightroom_light_requirement", "${c.lightroom_light_requirement}")
+    marrow.Save.cfg_set("exposure.server.print_time_bw", "${c.print_time_bw}")
+    marrow.Save.cfg_set("exposure.server.print_time_color", "${c.print_time_color}")
+    marrow.Save.cfg_set("exposure.server.print_time_chromatic", "${c.print_time_chromatic}")
+    marrow.Save.cfg_set("exposure.server.xp_bw", "${c.xp_bw}")
+    marrow.Save.cfg_set("exposure.server.xp_color", "${c.xp_color}")
+    marrow.Save.cfg_set("exposure.server.xp_chromatic", "${c.xp_chromatic}")
+    marrow.Save.cfg_set("exposure.server.stacked_photographs_size", "${c.stacked_photographs_size}")
+    set_b("exposure.server.film_roll_easy_renaming", c.film_roll_easy_renaming)
+    set_b("exposure.server.increase_projector_name_limit", c.increase_projector_name_limit)
+    set_b("exposure.server.cleanup_timed_out_uploads", c.cleanup_timed_out_uploads)
+    set_b("exposure.common.signed_album_glint", c.signed_album_glint)
+    set_b("exposure.common.different_developing_potion_colors", c.different_developing_potion_colors)
+    set_b("exposure.common.loot_chests", c.loot_chests)
+    set_b("exposure.client.recipe_tooltips_without_jei", c.recipe_tooltips_without_jei)
+    set_b("exposure.client.camera_details_tooltip", c.camera_details_tooltip)
+    set_b("exposure.client.camera_film_frames_tooltip", c.camera_film_frames_tooltip)
+    set_b("exposure.client.camera_shows_film_bar", c.camera_shows_film_bar)
+    set_b("exposure.client.photograph_photographer_tooltip", c.photograph_photographer_tooltip)
+    set_b("exposure.client.photograph_in_hand_hide_crosshair", c.photograph_in_hand_hide_crosshair)
+    set_b("exposure.client.camera_stand_tooltip", c.camera_stand_tooltip)
+    set_b("exposure.client.album_show_photos_count", c.album_show_photos_count)
+    set_b("exposure.client.viewfinder_middle_click_controls", c.viewfinder_middle_click_controls)
+    marrow.Save.cfg_set("exposure.client.viewfinder_zoom_sensitivity", "${c.viewfinder_zoom_sensitivity}")
+    set_b("exposure.client.hide_hud_in_viewfinder", c.hide_hud_in_viewfinder)
+    set_b("exposure.client.keep_post_effect", c.keep_post_effect)
+    marrow.Save.cfg_set("exposure.client.flash_capture_delay_ticks", "${c.flash_capture_delay_ticks}")
+    set_b("exposure.client.pixel_perfect_photo_frame", c.pixel_perfect_photo_frame)
+    set_b("exposure.client.photograph_renders_in_item_frame", c.photograph_renders_in_item_frame)
+    set_b("exposure.client.censor_projected_by_others", c.censor_projected_by_others)
+    set_b("exposure.client.censor_all_by_others", c.censor_all_by_others)
+    marrow.Save.cfg_set("exposure.client.photo_frame_culling_distance", "${c.photo_frame_culling_distance}")
+    set_b("exposure.client.export_viewed_photographs", c.export_viewed_photographs)
+    set_b("exposure.client.export_organize_by_world", c.export_organize_by_world)
+    marrow.Save.cfg_set("exposure.client.export_size_multiplier", "${c.export_size_multiplier}")
+}

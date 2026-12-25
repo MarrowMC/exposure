@@ -1,0 +1,64 @@
+{
+  "variants": {
+    "facing=north,printing=false,refracted=false": {
+      "model": "exposure:block/lightroom"
+    },
+    "facing=north,printing=false,refracted=true": {
+      "model": "exposure:block/lightroom"
+    },
+    "facing=north,printing=true,refracted=false": {
+      "model": "exposure:block/lightroom_printing"
+    },
+    "facing=north,printing=true,refracted=true": {
+      "model": "exposure:block/lightroom_printing"
+    },
+    "facing=east,printing=false,refracted=false": {
+      "model": "exposure:block/lightroom",
+      "y": 90
+    },
+    "facing=east,printing=false,refracted=true": {
+      "model": "exposure:block/lightroom",
+      "y": 90
+    },
+    "facing=east,printing=true,refracted=false": {
+      "model": "exposure:block/lightroom_printing",
+      "y": 90
+    },
+    "facing=east,printing=true,refracted=true": {
+      "model": "exposure:block/lightroom_printing",
+      "y": 90
+    },
+    "facing=south,printing=false,refracted=false": {
+      "model": "exposure:block/lightroom",
+      "y": 180
+    },
+    "facing=south,printing=false,refracted=true": {
+      "model": "exposure:block/lightroom",
+      "y": 180
+    },
+    "facing=south,printing=true,refracted=false": {
+      "model": "exposure:block/lightroom_printing",
+      "y": 180
+    },
+    "facing=south,printing=true,refracted=true": {
+      "model": "exposure:block/lightroom_printing",
+      "y": 180
+    },
+    "facing=west,printing=false,refracted=false": {
+      "model": "exposure:block/lightroom",
+      "y": 270
+    },
+    "facing=west,printing=false,refracted=true": {
+      "model": "exposure:block/lightroom",
+      "y": 270
+    },
+    "facing=west,printing=true,refracted=false": {
+      "model": "exposure:block/lightroom_printing",
+      "y": 270
+    },
+    "facing=west,printing=true,refracted=true": {
+      "model": "exposure:block/lightroom_printing",
+      "y": 270
+    }
+  }
+}

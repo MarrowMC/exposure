@@ -1,0 +1,418 @@
+namespace exposure
+
+// Bounded, rate-limited, anti-DoS C2S / S2C protocol and chunked `ExposureData`
+// upload/download reassembler for `exposure`.
+//
+// Security invariants:
+// - Every C2S packet is length-checked, type-checked, and rate-limited per player.
+// - Clients can NEVER upload unsolicited exposures: the server maintains an
+//   `ExpectedUpload` whitelist keyed by `(player_id, exposure_id)` with expiry.
+// - Chunked transfers cap chunk size at 16 KiB, total blob at `MAX_RLE_BYTES + 512`,
+//   and concurrent in-flight transfers at 4 per player (32 global).
+// - Completed blobs are verified by `decode_exposure_data` (trailing `xxh64` + exact RLE size).
+
+/// Maximum payload bytes per chunk on `exposure:data` (`16 KiB`, safely below `CMD_MAX_PAYLOAD_BYTES`).
+pub const CHUNK_PAYLOAD_BYTES: u64 = 16_384u64
+/// Maximum total bytes in a single chunked exposure transfer.
+pub const MAX_TRANSFER_BYTES: u64 = MAX_RLE_BYTES + 512u64
+/// Maximum chunks per transfer (`ceil(MAX_TRANSFER_BYTES / 16384)`).
+pub const MAX_TRANSFER_CHUNKS: u16 = 130u16
+/// Maximum concurrent in-flight chunked transfers per peer.
+pub const MAX_INFLIGHT_PER_PEER: u64 = 4u64
+/// Maximum concurrent in-flight chunked transfers globally.
+pub const MAX_INFLIGHT_GLOBAL: u64 = 32u64
+/// In-flight transfer timeout in ticks (`200` = 10 seconds).
+pub const TRANSFER_TIMEOUT_TICKS: u64 = 200u64
+/// Maximum C2S control packets accepted per player per 20-tick window.
+pub const RATE_LIMIT_MAIN_PER_SEC: u16 = 32u16
+/// Maximum C2S data chunks accepted per player per 20-tick window (`32 * 16 KiB = 512 KiB/s`).
+pub const RATE_LIMIT_DATA_PER_SEC: u16 = 32u16
+
+// C2S opcodes (`exposure:main`)
+/// Close current mod screen (refunds carried stack server-side).
+pub const C2S_CLOSE_SCREEN: u8 = 1u8
+/// Click a slot in the active `Lightroom` or `CameraAttachments` screen.
+pub const C2S_SLOT_CLICK: u8 = 2u8
+/// Lightroom button action (`0`=prev, `1`=next, `2`=print, `3`=print_creative, `4`=toggle_mode).
+pub const C2S_LIGHTROOM_ACTION: u8 = 3u8
+/// Camera setting update (`kind`, `u8_val`, `f32_val`).
+pub const C2S_CAMERA_SETTING: u8 = 4u8
+/// Release active camera shutter (or start/cancel self-timer).
+pub const C2S_CAMERA_RELEASE: u8 = 5u8
+/// Deactivate active camera viewfinder.
+pub const C2S_CAMERA_DEACTIVATE: u8 = 6u8
+/// Rotate controlled `CameraStandEntity` (`uid`, `yaw`, `pitch`).
+pub const C2S_STAND_TURN: u8 = 7u8
+/// Update a page note in an open `AlbumScreen` (`page`, `text`).
+pub const C2S_ALBUM_NOTE: u8 = 8u8
+/// Insert/remove photograph on an `AlbumScreen` page (`page`, `action`: `0`=insert_first/slot, `1`=remove, `inv_slot`).
+pub const C2S_ALBUM_PHOTO: u8 = 9u8
+/// Sign an open `AlbumScreen` (`title`).
+pub const C2S_ALBUM_SIGN: u8 = 10u8
+/// Submit `ItemRenameScreen` new name (`text`).
+pub const C2S_ITEM_RENAME: u8 = 11u8
+/// Request an `ExposureData` blob from the server (`exposure_id`).
+pub const C2S_EXPOSURE_REQUEST: u8 = 12u8
+/// Report Interplanar Projector / `/exposure load` client-side failure (`exposure_id`, `error_code`).
+pub const C2S_PROJECT_FAILED: u8 = 13u8
+/// Take album from a lectern (`dim, x, y, z`).
+pub const C2S_LECTERN_TAKE: u8 = 14u8
+/// Open `CameraAttachmentsScreen` for a camera in a specific player inventory slot (`0..35` or `40`).
+pub const C2S_OPEN_CAMERA_ATT: u8 = 15u8
+/// Remove/break a `PhotographFrame` or `CameraStand`? (Reserved; server handles via `EntityInteract`/`CombatDamage`.)
+pub const C2S_STAND_REMOVE_CAMERA: u8 = 16u8
+
+// Camera setting `kind` values for `C2S_CAMERA_SETTING`
+/// Shutter speed index (`0..10`).
+pub const CAM_SET_SHUTTER: u8 = 0u8
+/// Composition guide (`0..=3`).
+pub const CAM_SET_GUIDE: u8 = 1u8
+/// Self-timer (`0..=4`).
+pub const CAM_SET_TIMER: u8 = 2u8
+/// Flash mode (`0..=2`).
+pub const CAM_SET_FLASH: u8 = 3u8
+/// Normalized zoom (`f32` `0.0..=1.0`).
+pub const CAM_SET_ZOOM: u8 = 4u8
+/// Selfie mode toggle (`0`/`1`).
+pub const CAM_SET_SELFIE: u8 = 5u8
+
+// Slot click `action` values for `C2S_SLOT_CLICK`
+/// Left click (pickup/place/swap/merge).
+pub const CLICK_PRIMARY: u8 = 0u8
+/// Right click (split half / place 1).
+pub const CLICK_SECONDARY: u8 = 1u8
+/// Shift-left-click (quick-move).
+pub const CLICK_QUICK_MOVE: u8 = 2u8
+/// Double-click gather matching (`PickupAllMatching`).
+pub const CLICK_GATHER: u8 = 3u8
+/// Hotbar number-key swap (`aux` = `0..8`).
+pub const CLICK_HOTBAR_SWAP: u8 = 4u8
+/// Drop 1 (`aux=0`) or full stack (`aux=1`).
+pub const CLICK_DROP: u8 = 5u8
+
+// S2C opcodes (`exposure:main`)
+/// Sync active viewfinder camera state (or deactivate when `active == false`).
+pub const S2C_VIEWFINDER_SYNC: u8 = 1u8
+/// Open/update `LightroomScreen` snapshot.
+pub const S2C_LIGHTROOM_SYNC: u8 = 2u8
+/// Open/update `CameraAttachmentsScreen` snapshot.
+pub const S2C_CAMERA_ATT_SYNC: u8 = 3u8
+/// Open `PhotographScreen` or `FilmFrameInspectScreen` with 1..N frames.
+pub const S2C_SHOW_FRAMES: u8 = 4u8
+/// Open/update `AlbumScreen` (editable) or `AlbumViewScreen` (signed/lectern).
+pub const S2C_ALBUM_SYNC: u8 = 5u8
+/// Open `ItemRenameScreen` with current item name.
+pub const S2C_OPEN_RENAME: u8 = 6u8
+/// Sync all placed `PhotoFrameRecord`s and `CameraStandRecord`s for 3D rendering.
+pub const S2C_WORLD_ENTITIES_SYNC: u8 = 7u8
+/// Trigger client-side local PNG read (`Files.read`) and chunked upload for `/exposure load` or `InterplanarProjector`.
+pub const S2C_LOAD_LOCAL_PNG: u8 = 8u8
+/// Apply or clear `/shader` override (`""` clears).
+pub const S2C_SHADER_APPLY: u8 = 9u8
+/// Clear client 3D/exposure rendering cache.
+pub const S2C_CLEAR_CACHE: u8 = 10u8
+/// Open `ConfigScreen` on the client (from `/exposure config`).
+pub const S2C_OPEN_CONFIG: u8 = 11u8
+/// Close current mod screen on the client.
+pub const S2C_CLOSE_SCREEN: u8 = 12u8
+/// Trigger viewfinder shutter-close animation (`duration_ticks`).
+pub const S2C_SHUTTER_OPENED: u8 = 13u8
+/// Notify client that an `ExposureData` ID changed (invalidate GPU texture cache).
+pub const S2C_EXPOSURE_CHANGED: u8 = 14u8
+
+/// Per-player sliding-window rate-limit bucket.
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Peer/player ID.
+    pub peer_id: u32
+    /// Window start tick.
+    pub window_tick: u64
+    /// Accepted packets in current 20-tick window.
+    pub count: u16
+}
+
+/// Checks and increments `peer_id`'s rate-limit bucket; returns `true` if allowed.
+pub fn rate_limit_allow(mut buckets: Vec<RateBucket>, peer_id: u32, tick: u64, max_per_window: u16) -> bool {
+    let i: u64 = 0u64
+    while i < buckets.len() {
+        if buckets[i].peer_id == peer_id {
+            if tick >= buckets[i].window_tick + 20u64 || tick < buckets[i].window_tick {
+                buckets[i].window_tick = tick
+                buckets[i].count = 1u16
+                return true
+            }
+            if buckets[i].count >= max_per_window {
+                return false
+            }
+            buckets[i].count += 1u16
+            return true
+        }
+        i += 1u64
+    }
+    if buckets.len() >= 256u64 {
+        // Evict oldest bucket.
+        let _old: RateBucket = try { buckets.swap_remove(0u64)? } catch { std.NotFound { .. } => return false }
+    }
+    buckets.push(RateBucket { peer_id: peer_id, window_tick: tick, count: 1u16 })
+    true
+}
+
+/// Server-side whitelist entry authorizing one player to upload one specific `exposure_id`.
+@derive(Eq)
+pub struct ExpectedUpload {
+    /// Authorized player entity ID.
+    pub player_id: u32
+    /// Expected `exposure_id`.
+    pub exposure_id: str
+    /// Expected exposure type.
+    pub exp_type: ExposureType
+    /// True if triggered by `InterplanarProjector` (consumes projector & triggers `piercing_gaze`).
+    pub is_projection: bool
+    /// True if triggered by `/exposure load` (gives a printed photograph item on completion).
+    pub give_photograph: bool
+    /// Camera slot (`0..=40`) if from in-hand camera projection (`0xFFFF` otherwise).
+    pub camera_slot: u16
+    /// Expiry server tick.
+    pub expire_tick: u64
+}
+
+/// One in-flight chunked `ExposureData` reassembly buffer.
+pub struct InflightTransfer {
+    /// Sender peer ID (`0` for server -> client).
+    pub peer_id: u32
+    /// Exposure ID.
+    pub exposure_id: str
+    /// Expected total byte length.
+    pub total_len: u32
+    /// Expected chunk count (`1..=MAX_TRANSFER_CHUNKS`).
+    pub chunk_count: u16
+    /// Number of distinct chunks received so far.
+    pub received_count: u16
+    /// Per-chunk received flags.
+    pub received: Vec<bool>
+    /// Reassembly buffer (`len == total_len`).
+    pub buf: Vec<u8>
+    /// Last activity tick.
+    pub last_tick: u64
+}
+
+/// Splits an encoded `ExposureData` blob into framed `exposure:data` chunk packets.
+/// Frame layout: `ver:u8(1) | id:str | total_len:u32 | chunk_idx:u16 | chunk_count:u16 | payload:bytes`.
+pub fn encode_exposure_chunks(exposure_id: str, blob: [u8]) -> Option<Vec<Vec<u8>>> {
+    if !is_safe_exposure_id(exposure_id) || blob.is_empty() || blob.len() > MAX_TRANSFER_BYTES {
+        return .None
+    }
+    let cc_u64: u64 = (blob.len() + CHUNK_PAYLOAD_BYTES - 1u64) / CHUNK_PAYLOAD_BYTES
+    if cc_u64 == 0u64 || cc_u64 > MAX_TRANSFER_CHUNKS.to_u64() { return .None }
+    let cc: u16 = cc_u64.to_u16()
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(cc_u64)
+    let idx: u64 = 0u64
+    while idx < cc_u64 {
+        let start: u64 = idx * CHUNK_PAYLOAD_BYTES
+        let end: u64 = if start + CHUNK_PAYLOAD_BYTES > blob.len() { blob.len() } else { start + CHUNK_PAYLOAD_BYTES }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity((end - start) + exposure_id.len() + 16u64)
+        b.push_byte(1u8)
+        wr_str(mut b, exposure_id, MAX_EXPOSURE_ID_BYTES)
+        b.push_u32_le(blob.len().to_u32())
+        b.push_u16_le(idx.to_u16())
+        b.push_u16_le(cc)
+        b.push_bytes(blob[start..end])
+        out.push(std.bytes.Bytes.into_vec(move b))
+        idx += 1u64
+    }
+    .Some(move out)
+}
+
+/// Peeks the `exposure_id` from a raw `exposure:data` chunk packet (for whitelist check before buffering).
+pub fn peek_chunk_exposure_id(pkt: [u8]) -> Option<str> {
+    if pkt.len() < 12u64 || pkt.len() > CHUNK_PAYLOAD_BYTES + 256u64 { return .None }
+    let r: BinReader = BinReader.new()
+    if rd_u8(mut r, pkt) != 1u8 { return .None }
+    let id: str = rd_str(mut r, pkt, MAX_EXPOSURE_ID_BYTES)
+    if r.failed || !is_safe_exposure_id(id) { .None } else { .Some(id) }
+}
+
+/// Purges expired in-flight transfers older than `TRANSFER_TIMEOUT_TICKS`.
+pub fn prune_inflight_transfers(mut list: Vec<InflightTransfer>, tick: u64) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if tick >= list[i].last_tick + TRANSFER_TIMEOUT_TICKS {
+            let _old: Option<InflightTransfer> = try { .Some(list.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Feeds one `exposure:data` chunk into `list`. Returns `.Some((exposure_id, ExposureData))` once
+/// all chunks arrive and pass `decode_exposure_data`; silently drops malformed, duplicate, or
+/// over-quota chunks without unbounded allocation.
+pub fn feed_exposure_chunk(
+    mut list: Vec<InflightTransfer>,
+    peer_id: u32,
+    tick: u64,
+    pkt: [u8],
+) -> Option<(str, ExposureData)> {
+    if pkt.len() < 12u64 || pkt.len() > CHUNK_PAYLOAD_BYTES + 256u64 { return .None }
+    let r: BinReader = BinReader.new()
+    if rd_u8(mut r, pkt) != 1u8 { return .None }
+    let id: str = rd_str(mut r, pkt, MAX_EXPOSURE_ID_BYTES)
+    let total_len: u32 = rd_u32(mut r, pkt)
+    let cidx: u16 = rd_u16(mut r, pkt)
+    let ccnt: u16 = rd_u16(mut r, pkt)
+    if r.failed || !is_safe_exposure_id(id) { return .None }
+    let tl: u64 = total_len.to_u64()
+    if tl == 0u64 || tl > MAX_TRANSFER_BYTES { return .None }
+    let want_cc: u64 = (tl + CHUNK_PAYLOAD_BYTES - 1u64) / CHUNK_PAYLOAD_BYTES
+    if ccnt.to_u64() != want_cc || ccnt > MAX_TRANSFER_CHUNKS || cidx >= ccnt { return .None }
+    let start: u64 = cidx.to_u64() * CHUNK_PAYLOAD_BYTES
+    let want_plen: u64 = if start + CHUNK_PAYLOAD_BYTES > tl { tl - start } else { CHUNK_PAYLOAD_BYTES }
+    let payload: [u8] = pkt[r.pos..pkt.len()]
+    if payload.len() != want_plen { return .None }
+
+    // Fast path: single-chunk transfer needs no reassembly slot.
+    if ccnt == 1u16 {
+        let .Some(ed) = decode_exposure_data(payload) else { return .None }
+        return .Some((id, ed))
+    }
+
+    prune_inflight_transfers(mut list, tick)
+
+    let found: Option<u64> = .None
+    let peer_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].peer_id == peer_id {
+            peer_cnt += 1u64
+            if list[i].exposure_id == id {
+                found = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+
+    let slot: u64 = match found {
+        .Some(idx) => {
+            if list[idx].total_len != total_len || list[idx].chunk_count != ccnt {
+                let _old: Option<InflightTransfer> = try { .Some(list.swap_remove(idx)?) } catch { std.NotFound { .. } => .None }
+                return .None
+            }
+            idx
+        },
+        .None => {
+            if peer_cnt >= MAX_INFLIGHT_PER_PEER || list.len() >= MAX_INFLIGHT_GLOBAL {
+                return .None
+            }
+            let rec: Vec<bool> = Vec.filled<bool>(ccnt.to_u64(), false)
+            let buf: Vec<u8> = Vec.filled<u8>(tl, 0u8)
+            let ni: u64 = list.len()
+            list.push(InflightTransfer {
+                peer_id: peer_id,
+                exposure_id: id.clone(),
+                total_len: total_len,
+                chunk_count: ccnt,
+                received_count: 0u16,
+                received: move rec,
+                buf: move buf,
+                last_tick: tick,
+            })
+            ni
+        },
+    }
+
+    let ci: u64 = cidx.to_u64()
+    if !list[slot].received[ci] {
+        list[slot].received[ci] = true
+        list[slot].received_count += 1u16
+        let k: u64 = 0u64
+        while k < want_plen {
+            list[slot].buf[start + k] = payload[k]
+            k += 1u64
+        }
+    }
+    list[slot].last_tick = tick
+
+    if list[slot].received_count == list[slot].chunk_count {
+        let done: InflightTransfer = try { list.swap_remove(slot)? } catch { std.NotFound { .. } => return .None }
+        let .Some(ed) = decode_exposure_data(done.buf.view_of()) else { return .None }
+        return .Some((done.exposure_id, ed))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Small C2S packet builders
+// ---------------------------------------------------------------------------
+
+/// Encodes a 1-byte `C2S` opcode with no arguments.
+pub fn pkt_op(op: u8) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(op)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_SLOT_CLICK`. `area`: `0` = container slot, `1` = player inventory slot (`0..35`).
+pub fn pkt_c2s_slot_click(screen_id: u16, area: u8, slot: u16, action: u8, aux: u8) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_byte(C2S_SLOT_CLICK)
+    b.push_u16_le(screen_id)
+    b.push_byte(area)
+    b.push_u16_le(slot)
+    b.push_byte(action)
+    b.push_byte(aux)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_LIGHTROOM_ACTION`.
+pub fn pkt_c2s_lightroom_action(act: u8) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(C2S_LIGHTROOM_ACTION)
+    b.push_byte(act)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_CAMERA_SETTING`.
+pub fn pkt_c2s_camera_setting(kind: u8, uval: u8, fval: f32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64)
+    b.push_byte(C2S_CAMERA_SETTING)
+    b.push_byte(kind)
+    b.push_byte(uval)
+    wr_f32(mut b, fval)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_ALBUM_NOTE`.
+pub fn pkt_c2s_album_note(page: u8, note: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(note.len() + 6u64)
+    b.push_byte(C2S_ALBUM_NOTE)
+    b.push_byte(page)
+    wr_str(mut b, note, MAX_ALBUM_NOTE_BYTES)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_ALBUM_PHOTO` (`act`: `0`=insert from `inv_slot`, `1`=remove to inventory).
+pub fn pkt_c2s_album_photo(page: u8, act: u8, inv_slot: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    b.push_byte(C2S_ALBUM_PHOTO)
+    b.push_byte(page)
+    b.push_byte(act)
+    b.push_u16_le(inv_slot)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_ALBUM_SIGN` or `C2S_ITEM_RENAME` or `C2S_EXPOSURE_REQUEST`.
+pub fn pkt_op_str(op: u8, s: str, max_len: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    b.push_byte(op)
+    wr_str(mut b, s, max_len)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `C2S_PROJECT_FAILED`.
+pub fn pkt_c2s_project_failed(exposure_id: str, error_code: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(exposure_id.len() + error_code.len() + 6u64)
+    b.push_byte(C2S_PROJECT_FAILED)
+    wr_str(mut b, exposure_id, MAX_EXPOSURE_ID_BYTES)
+    wr_str(mut b, error_code, 64u64)
+    std.bytes.Bytes.into_vec(move b)
+}

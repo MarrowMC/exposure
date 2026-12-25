@@ -1,0 +1,17 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "exposure:photograph_aging",
+  "category": "misc",
+  "pattern": [
+    "QAB"
+  ],
+  "key": {
+    "Q": "exposure:photograph",
+    "A": "#exposure:photo_agers",
+    "B": "minecraft:brush"
+  },
+  "result": {
+    "id": "exposure:aged_photograph",
+    "count": 1
+  }
+}

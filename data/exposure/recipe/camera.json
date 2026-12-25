@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "group": "camera",
+  "pattern": [
+    "LIB",
+    "IGI",
+    "III"
+  ],
+  "key": {
+    "B": "#minecraft:buttons",
+    "G": "#c:glass_panes/colorless",
+    "I": "#c:ingots/iron",
+    "L": "minecraft:lever"
+  },
+  "result": {
+    "id": "exposure:camera",
+    "count": 1
+  }
+}

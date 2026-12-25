@@ -1,0 +1,16 @@
+{
+  "type": "marrow:custom_crafting",
+  "id": "exposure:black_and_white_film_developing",
+  "category": "misc",
+  "pattern": [
+    "FW"
+  ],
+  "key": {
+    "F": "#exposure:black_and_white_film_rolls",
+    "W": "minecraft:potion"
+  },
+  "result": {
+    "id": "exposure:developed_black_and_white_film",
+    "count": 1
+  }
+}
