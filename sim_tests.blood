@@ -267,8 +267,8 @@ test "sim: anti-exploit C2S (unsolicited upload, spoofed creative print, out-of-
         }
 
         // 4. Non-op `/exposure palette list` denied; op allowed; URL `/exposure load` rejected.
-        marrow.sim_set_command_text(sim, "/exposure palette list")
         marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 0u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/exposure palette list")
         on_command_exec()
         if claim_state() is .Some(l5) {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l5.value)
@@ -276,14 +276,15 @@ test "sim: anti-exploit C2S (unsolicited upload, spoofed creative print, out-of-
             marrow.state_release<std.Box<LiveState>>(move l5)
         }
         marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 2u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/exposure palette list")
         on_command_exec()
         if claim_state() is .Some(l6) {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l6.value)
             assert sl[0u64].last_msg.contains("map_colors_plus")
             marrow.state_release<std.Box<LiveState>>(move l6)
         }
-        marrow.sim_set_command_text(sim, "/exposure load https://example.com/a.png")
         marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 4u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/exposure load https://example.com/a.png")
         on_command_exec()
         if claim_state() is .Some(l7) {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l7.value)
