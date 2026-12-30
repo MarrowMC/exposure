@@ -17,7 +17,7 @@ Status tags:
 
 | Upstream ID | Status | Notes |
 |---|---|---|
-| `exposure:lightroom` | `done` | 16 explicit blockstate variants (`facing` x `printing` x `refracted`), wood sound, hardness `2.5`, axe-mineable, 7-slot inventory, B&W / color / chromatic printing, light-level check, `PortBus` hopper I/O, comparator output, save/reload persistence, `marrow fuzz` clean. |
+| `exposure:lightroom` | `done` | 16 explicit blockstate variants (`facing` x `printing` x `refracted`), wood sound, hardness `2.5`, axe-mineable, 7-slot inventory, B&W / color / chromatic printing (incl. configurable `dyes_*` lists), light-level check, `PortBus` hopper I/O, comparator output, save/reload persistence, `marrow fuzz` clean. |
 | `exposure:flash` | `done` | Invisible, replaceable, non-colliding, waterloggable, light level `15`, unbreakable, 8-tick server lifetime, `marrow fuzz` clean. |
 
 ## 2. Items (19 / 19; 16 in `exposure:exposure` tab, 3 hidden)
