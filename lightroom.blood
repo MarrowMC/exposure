@@ -7,15 +7,15 @@ namespace exposure
 /// Active printing process derived from `PrintingMode`, frame type, and chromatic step.
 @derive(Copy, Eq)
 pub enum PrintingProcess {
-    /// Regular B&W print (consumes paper + black dye).
+    /// Regular B&W print (consumes paper + black dye by default).
     BlackAndWhite
-    /// Regular color print (consumes paper + C/M/Y/K dyes).
+    /// Regular color print (consumes paper + C/M/Y/K dyes by default).
     Color
-    /// Chromatic step 0: Red layer (consumes paper + magenta + yellow).
+    /// Chromatic step 0: Red layer (consumes paper + magenta + yellow by default).
     ChromaticRed
-    /// Chromatic step 1: Green layer (consumes 1-layer sheet + cyan + yellow).
+    /// Chromatic step 1: Green layer (consumes 1-layer sheet + cyan + yellow by default).
     ChromaticGreen
-    /// Chromatic step 2: Blue layer (consumes 2-layer sheet + cyan + magenta).
+    /// Chromatic step 2: Blue layer (consumes 2-layer sheet + cyan + magenta by default).
     ChromaticBlue
 }
 
@@ -50,16 +50,17 @@ pub fn process_xp(p: PrintingProcess, cfg: ExposureConfig) -> u32 {
     }
 }
 
-/// Returns the bitmask of required dye slots (`bit 0`=C, `1`=M, `2`=Y, `3`=K).
+/// Returns the required `[cyan, magenta, yellow, black]` dye counts for `p` (each clamped to `<= 64`).
 @budget(max_heap_allocs: 0)
-pub fn process_dye_mask(p: PrintingProcess) -> u8 {
-    match p {
-        .BlackAndWhite => 8u8,             // K
-        .Color => 15u8,                    // C+M+Y+K
-        .ChromaticRed => 2u8 | 4u8,        // M+Y
-        .ChromaticGreen => 1u8 | 4u8,      // C+Y
-        .ChromaticBlue => 1u8 | 2u8,       // C+M
+pub fn process_dye_counts(p: PrintingProcess, cfg: ExposureConfig) -> [u8; 4] {
+    let raw: [u8; 4] = match p {
+        .BlackAndWhite => cfg.dyes_black_and_white,
+        .Color => cfg.dyes_color,
+        .ChromaticRed => cfg.dyes_chromatic_red,
+        .ChromaticGreen => cfg.dyes_chromatic_green,
+        .ChromaticBlue => cfg.dyes_chromatic_blue,
     }
+    clamp_dye_counts(raw)
 }
 
 /// Determines the `PrintingProcess` for `lr`, the selected frame's `exp_type`, and `chromatic_step` (`0..=2`).
@@ -111,15 +112,20 @@ pub fn camera_slot_for_item(ids: IdTable, reg: ExposureRegistries, item_hash: u6
     else { .None }
 }
 
-/// Checks whether `lr` has all required dyes for `proc`.
 @budget(max_heap_allocs: 0)
-pub fn lightroom_has_dyes(lr: LightroomState, proc: PrintingProcess) -> bool {
-    let m: u8 = process_dye_mask(proc)
-    if (m & 1u8) != 0u8 && stack_is_empty(lr.slots[LR_CYAN]) { return false }
-    if (m & 2u8) != 0u8 && stack_is_empty(lr.slots[LR_MAGENTA]) { return false }
-    if (m & 4u8) != 0u8 && stack_is_empty(lr.slots[LR_YELLOW]) { return false }
-    if (m & 8u8) != 0u8 && stack_is_empty(lr.slots[LR_BLACK]) { return false }
-    true
+priv fn has_at_least(s: StoredStack, need: u8) -> bool {
+    if need == 0u8 { return true }
+    !stack_is_empty(s) && s.count >= need.to_u32()
+}
+
+/// Checks whether `lr` has all required dye counts for `proc` under `cfg`.
+@budget(max_heap_allocs: 0)
+pub fn lightroom_has_dyes(lr: LightroomState, proc: PrintingProcess, cfg: ExposureConfig) -> bool {
+    let req: [u8; 4] = process_dye_counts(proc, cfg)
+    has_at_least(lr.slots[LR_CYAN], req[0u64])
+        && has_at_least(lr.slots[LR_MAGENTA], req[1u64])
+        && has_at_least(lr.slots[LR_YELLOW], req[2u64])
+        && has_at_least(lr.slots[LR_BLACK], req[3u64])
 }
 
 /// Checks whether `lr` can output the result of `proc` (`result_stacked_count` is current count when `RESULT` holds `stacked_photographs`).
@@ -156,24 +162,31 @@ pub fn lightroom_can_print(
     }
     if !paper_ok { return false }
     if !lightroom_can_output(ids, lr, proc, result_stacked_count, cfg.stacked_photographs_size) { return false }
-    if !lightroom_has_dyes(lr, proc) { return false }
+    if !lightroom_has_dyes(lr, proc, cfg) { return false }
     effective_light >= cfg.lightroom_light_requirement
 }
 
-/// Deducts 1 paper/sheet and 1 of each required dye from `lr.slots` (call only after `lightroom_can_print`).
+/// Deducts 1 paper/sheet and the configured dye counts for `proc` from `lr.slots` (call only after `lightroom_can_print`).
 @budget(max_heap_allocs: 0)
-pub fn lightroom_consume_ingredients(mut lr: LightroomState, proc: PrintingProcess) {
+pub fn lightroom_consume_ingredients(mut lr: LightroomState, proc: PrintingProcess, cfg: ExposureConfig) {
     lr.slots[LR_PAPER] = dec_one(lr.slots[LR_PAPER])
-    let m: u8 = process_dye_mask(proc)
-    if (m & 1u8) != 0u8 { lr.slots[LR_CYAN] = dec_one(lr.slots[LR_CYAN]) }
-    if (m & 2u8) != 0u8 { lr.slots[LR_MAGENTA] = dec_one(lr.slots[LR_MAGENTA]) }
-    if (m & 4u8) != 0u8 { lr.slots[LR_YELLOW] = dec_one(lr.slots[LR_YELLOW]) }
-    if (m & 8u8) != 0u8 { lr.slots[LR_BLACK] = dec_one(lr.slots[LR_BLACK]) }
+    let req: [u8; 4] = process_dye_counts(proc, cfg)
+    if req[0u64] > 0u8 { lr.slots[LR_CYAN] = dec_by(lr.slots[LR_CYAN], req[0u64].to_u32()) }
+    if req[1u64] > 0u8 { lr.slots[LR_MAGENTA] = dec_by(lr.slots[LR_MAGENTA], req[1u64].to_u32()) }
+    if req[2u64] > 0u8 { lr.slots[LR_YELLOW] = dec_by(lr.slots[LR_YELLOW], req[2u64].to_u32()) }
+    if req[3u64] > 0u8 { lr.slots[LR_BLACK] = dec_by(lr.slots[LR_BLACK], req[3u64].to_u32()) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dec_by(s: StoredStack, n: u32) -> StoredStack {
+    if n == 0u32 { s }
+    else if s.count <= n { StoredStack.empty() }
+    else { StoredStack { item_hash: s.item_hash, count: s.count - n, meta_id: s.meta_id } }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn dec_one(s: StoredStack) -> StoredStack {
-    if s.count <= 1u32 { StoredStack.empty() } else { StoredStack { item_hash: s.item_hash, count: s.count - 1u32, meta_id: s.meta_id } }
+    dec_by(s, 1u32)
 }
 
 /// Computes upstream `LightroomBlock.getAnalogOutputSignal` (`0..=15`).

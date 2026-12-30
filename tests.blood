@@ -497,7 +497,7 @@ test "lightroom rules, comparator, loot tables, and advancement tags" {
     assert !lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 12u8)
     assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 13u8)
     assert !lightroom_can_print(ids, cfg, lr, true, .Color, 0u64, 0u32, 15u8)
-    lightroom_consume_ingredients(mut lr, .BlackAndWhite)
+    lightroom_consume_ingredients(mut lr, .BlackAndWhite, cfg)
     assert lr.slots[LR_PAPER].count == 1u32 && lr.slots[LR_BLACK].count == 1u32
 
     // Loot: shipwreck_map yields chromatic film and panes over 200 rolls.
@@ -534,6 +534,129 @@ test "lightroom rules, comparator, loot tables, and advancement tags" {
     assert tags.contains("rgb_filter_bw")
     assert tags.contains("in_end")
     assert tags.contains("wildlife_minecraft:wolf")
+}
+
+test "lightroom configurable dye lists parse, clamp, fail closed, and consume exact counts" {
+    let ids: IdTable = IdTable.new()
+    let def: ExposureConfig = ExposureConfig.default()
+
+    // Upstream 1.9.21 defaults.
+    assert process_dye_counts(.BlackAndWhite, def) == [0u8, 0u8, 0u8, 1u8]
+    assert process_dye_counts(.Color, def) == [1u8, 1u8, 1u8, 1u8]
+    assert process_dye_counts(.ChromaticRed, def) == [0u8, 1u8, 1u8, 0u8]
+    assert process_dye_counts(.ChromaticGreen, def) == [1u8, 0u8, 1u8, 0u8]
+    assert process_dye_counts(.ChromaticBlue, def) == [1u8, 1u8, 0u8, 0u8]
+
+    // CSV, whitespace, bracketed, quoted, and repeated entries.
+    assert parse_dye_list("black") == .Some([0u8, 0u8, 0u8, 1u8])
+    assert parse_dye_list(" black , black ") == .Some([0u8, 0u8, 0u8, 2u8])
+    assert parse_dye_list("[\"black\", \"black\"]") == .Some([0u8, 0u8, 0u8, 2u8])
+    assert parse_dye_list("['cyan', 'yellow', 'cyan']") == .Some([2u8, 0u8, 1u8, 0u8])
+    assert parse_dye_list("[magenta, cyan, black, yellow, magenta]") == .Some([1u8, 2u8, 1u8, 1u8])
+
+    // Canonical format round-trip.
+    let sample: [u8; 4] = [2u8, 1u8, 0u8, 3u8]
+    let fmt: str = format_dye_list(sample)
+    assert fmt == "cyan,cyan,magenta,black,black,black"
+    assert parse_dye_list(fmt) == .Some(sample)
+
+    // Empty and invalid lists fail closed (upstream uses defineList, not defineListAllowEmpty).
+    assert parse_dye_list("").is_none()
+    assert parse_dye_list("   ").is_none()
+    assert parse_dye_list("[]").is_none()
+    assert parse_dye_list("[   ]").is_none()
+    assert parse_dye_list("[black").is_none()
+    assert parse_dye_list("black]").is_none()
+    assert parse_dye_list("black,").is_none()
+    assert parse_dye_list(",black").is_none()
+    assert parse_dye_list("black,,cyan").is_none()
+    assert parse_dye_list("red").is_none()
+    assert parse_dye_list("black,red").is_none()
+    assert parse_dye_list("minecraft:black_dye").is_none()
+    assert parse_dye_list("BLACK").is_none()
+    assert parse_dye_list("\"black").is_none()
+    assert parse_dye_list("\"black'").is_none()
+    assert parse_dye_list("\" black \"").is_none()
+    assert parse_dye_list("[\"\"]").is_none()
+
+    // Per-dye clamping to <= 64 (and still rejecting trailing invalid entries).
+    let many: str = ""
+    let i: u64 = 0u64
+    while i < 70u64 {
+        if i > 0u64 { many.push(",") }
+        many.push("black")
+        i += 1u64
+    }
+    assert parse_dye_list(many) == .Some([0u8, 0u8, 0u8, 64u8])
+    let many_bad: str = many.clone()
+    many_bad.push(",green")
+    assert parse_dye_list(many_bad).is_none()
+    assert parse_dye_list(format_dye_list([100u8, 0u8, 0u8, 0u8])) == .Some([64u8, 0u8, 0u8, 0u8])
+
+    // Repeated dyes require and consume exact N (cannot print with N - 1).
+    let cfg: ExposureConfig = ExposureConfig.default()
+    cfg.dyes_black_and_white = [0u8, 0u8, 0u8, 2u8]
+    cfg.dyes_color = [2u8, 0u8, 3u8, 1u8]
+    cfg.dyes_chromatic_red = [0u8, 2u8, 0u8, 0u8]
+    cfg.dyes_chromatic_green = [1u8, 0u8, 2u8, 0u8]
+    cfg.dyes_chromatic_blue = [0u8, 0u8, 0u8, 1u8]
+
+    let lr: LightroomState = LightroomState.new(0i32, 0i32, 64i32, 0i32, FACING_NORTH)
+    lr.slots[LR_PAPER] = StoredStack { item_hash: ids.mc_paper, count: 5u32, meta_id: 0u32 }
+    lr.slots[LR_BLACK] = StoredStack { item_hash: ids.mc_black_dye, count: 1u32, meta_id: 0u32 }
+    assert !lightroom_has_dyes(lr, .BlackAndWhite, cfg)
+    assert !lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 15u8)
+    lr.slots[LR_BLACK] = StoredStack { item_hash: ids.mc_black_dye, count: 3u32, meta_id: 0u32 }
+    assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .BlackAndWhite, cfg)
+    assert lr.slots[LR_PAPER].count == 4u32
+    assert lr.slots[LR_BLACK].count == 1u32
+    assert !lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 15u8)
+
+    // Custom color combination (2C + 0M + 3Y + 1K) ignores missing magenta and clears exact-count slots.
+    lr.slots[LR_CYAN] = StoredStack { item_hash: ids.mc_cyan_dye, count: 2u32, meta_id: 0u32 }
+    lr.slots[LR_YELLOW] = StoredStack { item_hash: ids.mc_yellow_dye, count: 2u32, meta_id: 0u32 }
+    assert !lightroom_can_print(ids, cfg, lr, true, .Color, 0u64, 0u32, 15u8)
+    lr.slots[LR_YELLOW] = StoredStack { item_hash: ids.mc_yellow_dye, count: 5u32, meta_id: 0u32 }
+    assert lightroom_can_print(ids, cfg, lr, true, .Color, 0u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .Color, cfg)
+    assert lr.slots[LR_PAPER].count == 3u32
+    assert stack_is_empty(lr.slots[LR_CYAN])
+    assert stack_is_empty(lr.slots[LR_MAGENTA])
+    assert lr.slots[LR_YELLOW].count == 2u32
+    assert stack_is_empty(lr.slots[LR_BLACK])
+
+    // Custom chromatic R/G/B lists.
+    lr.refracted = true
+    lr.mode = .Chromatic
+    lr.slots[LR_MAGENTA] = StoredStack { item_hash: ids.mc_magenta_dye, count: 2u32, meta_id: 0u32 }
+    assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .ChromaticRed, cfg)
+    assert stack_is_empty(lr.slots[LR_MAGENTA])
+
+    lr.slots[LR_PAPER] = StoredStack { item_hash: ids.chromatic_sheet, count: 1u32, meta_id: 0u32 }
+    lr.slots[LR_CYAN] = StoredStack { item_hash: ids.mc_cyan_dye, count: 1u32, meta_id: 0u32 }
+    assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 1u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .ChromaticGreen, cfg)
+    assert stack_is_empty(lr.slots[LR_CYAN]) && stack_is_empty(lr.slots[LR_YELLOW])
+
+    lr.slots[LR_PAPER] = StoredStack { item_hash: ids.chromatic_sheet, count: 1u32, meta_id: 0u32 }
+    assert !lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 2u64, 0u32, 15u8)
+    lr.slots[LR_BLACK] = StoredStack { item_hash: ids.mc_black_dye, count: 1u32, meta_id: 0u32 }
+    assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 2u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .ChromaticBlue, cfg)
+    assert stack_is_empty(lr.slots[LR_BLACK])
+
+    // Direct out-of-range struct values are clamped to 64 by process_dye_counts.
+    cfg.dyes_black_and_white = [0u8, 0u8, 0u8, 200u8]
+    assert process_dye_counts(.BlackAndWhite, cfg) == [0u8, 0u8, 0u8, 64u8]
+    lr.refracted = false
+    lr.mode = .Regular
+    lr.slots[LR_PAPER] = StoredStack { item_hash: ids.mc_paper, count: 1u32, meta_id: 0u32 }
+    lr.slots[LR_BLACK] = StoredStack { item_hash: ids.mc_black_dye, count: 64u32, meta_id: 0u32 }
+    assert lightroom_can_print(ids, cfg, lr, true, .BlackAndWhite, 0u64, 0u32, 15u8)
+    lightroom_consume_ingredients(mut lr, .BlackAndWhite, cfg)
+    assert stack_is_empty(lr.slots[LR_BLACK])
 }
 
 test "3d mesh builders produce non-empty valid Vertex32 geometry" {

@@ -887,7 +887,7 @@ pub fn finish_lightroom_print(mut st: LiveState, idx: u64, creative_free: bool) 
     }
 
     if !creative_free {
-        lightroom_consume_ingredients(mut lr, proc)
+        lightroom_consume_ingredients(mut lr, proc, st.cfg)
         lr.stored_xp += process_xp(proc, st.cfg)
     }
 

@@ -77,14 +77,32 @@ test "sim: init, config reload, corrupt save fail-closed, and ghost-screen reset
             assert sl[0u64].lightrooms.is_empty()
             marrow.state_release<std.Box<LiveState>>(move l2)
         }
-        // Config save/load roundtrip.
+        // Config save/load roundtrip (including Lightroom dye lists and fail-closed defaults).
         marrow.Save.cfg_set("exposure.server.print_time_bw", "40")
         marrow.Save.cfg_set("exposure.server.lightroom_light_requirement", "99") // clamped to 15
+        marrow.Save.cfg_set("exposure.server.dyes_black_and_white", "[\"black\", \"black\"]")
+        marrow.Save.cfg_set("exposure.server.dyes_color", "cyan, yellow, cyan")
+        marrow.Save.cfg_set("exposure.server.dyes_chromatic_red", "[]") // empty -> default
+        marrow.Save.cfg_set("exposure.server.dyes_chromatic_green", "cyan,purple") // invalid -> default
+        marrow.Save.cfg_set("exposure.server.dyes_chromatic_blue", "magenta,black")
         on_config_reload()
         if claim_state() is .Some(l3) {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut l3.value)
             assert sl[0u64].cfg.print_time_bw == 40u32
             assert sl[0u64].cfg.lightroom_light_requirement == 15u8
+            assert sl[0u64].cfg.dyes_black_and_white == [0u8, 0u8, 0u8, 2u8]
+            assert sl[0u64].cfg.dyes_color == [2u8, 0u8, 1u8, 0u8]
+            assert sl[0u64].cfg.dyes_chromatic_red == [0u8, 1u8, 1u8, 0u8]
+            assert sl[0u64].cfg.dyes_chromatic_green == [1u8, 0u8, 1u8, 0u8]
+            assert sl[0u64].cfg.dyes_chromatic_blue == [0u8, 1u8, 0u8, 1u8]
+            config_save(sl[0u64].cfg)
+            let reloaded: ExposureConfig = config_load()
+            assert reloaded.dyes_black_and_white == [0u8, 0u8, 0u8, 2u8]
+            assert reloaded.dyes_color == [2u8, 0u8, 1u8, 0u8]
+            assert reloaded.dyes_chromatic_red == [0u8, 1u8, 1u8, 0u8]
+            assert reloaded.dyes_chromatic_green == [1u8, 0u8, 1u8, 0u8]
+            assert reloaded.dyes_chromatic_blue == [0u8, 1u8, 0u8, 1u8]
+            assert marrow.Save.cfg_get("exposure.server.dyes_black_and_white", "") == "black,black"
             marrow.state_release<std.Box<LiveState>>(move l3)
         }
         on_shutdown()

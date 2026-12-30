@@ -4,6 +4,9 @@ namespace exposure
 // (`Server`, `Common`, and `Client` sections). Persisted through `marrow.Save.cfg_get`/`cfg_set`.
 // Note: external HTTP(S) URL loading is intentionally omitted (fail-closed) for security.
 
+/// Maximum required count of a single CMYK dye per Lightroom print (one item stack).
+pub const MAX_PRINTING_DYE_COUNT: u8 = 64u8
+
 /// Validated Exposure configuration (Server + Common + Client).
 @derive(Copy, Eq)
 pub struct ExposureConfig {
@@ -48,6 +51,16 @@ pub struct ExposureConfig {
     // --- Server: lightroom ---
     /// Required light level above Lightroom (`0..=15`, default `13`).
     pub lightroom_light_requirement: u8
+    /// Required `[cyan, magenta, yellow, black]` dye counts for B&W prints (default `black`).
+    pub dyes_black_and_white: [u8; 4]
+    /// Required `[cyan, magenta, yellow, black]` dye counts for color prints (default `cyan,magenta,yellow,black`).
+    pub dyes_color: [u8; 4]
+    /// Required `[cyan, magenta, yellow, black]` dye counts for chromatic red prints (default `magenta,yellow`).
+    pub dyes_chromatic_red: [u8; 4]
+    /// Required `[cyan, magenta, yellow, black]` dye counts for chromatic green prints (default `cyan,yellow`).
+    pub dyes_chromatic_green: [u8; 4]
+    /// Required `[cyan, magenta, yellow, black]` dye counts for chromatic blue prints (default `cyan,magenta`).
+    pub dyes_chromatic_blue: [u8; 4]
     /// B&W print time in ticks (default `80`).
     pub print_time_bw: u32
     /// Color print time in ticks (default `160`).
@@ -169,6 +182,11 @@ pub fn ExposureConfig.default() -> ExposureConfig {
         projecting_enabled: true,
         projecting_timeout_ticks: 100u32,
         lightroom_light_requirement: 13u8,
+        dyes_black_and_white: [0u8, 0u8, 0u8, 1u8],
+        dyes_color: [1u8, 1u8, 1u8, 1u8],
+        dyes_chromatic_red: [0u8, 1u8, 1u8, 0u8],
+        dyes_chromatic_green: [1u8, 0u8, 1u8, 0u8],
+        dyes_chromatic_blue: [1u8, 1u8, 0u8, 0u8],
         print_time_bw: 80u32,
         print_time_color: 160u32,
         print_time_chromatic: 120u32,
@@ -254,6 +272,79 @@ priv fn cfg_argb(key: str, def: u32) -> u32 needs { marrow.Save } {
     parse_hex_argb(v) ?? def
 }
 
+/// Clamps each `[cyan, magenta, yellow, black]` dye count to `MAX_PRINTING_DYE_COUNT` (`64`).
+@budget(max_heap_allocs: 0)
+pub fn clamp_dye_counts(counts: [u8; 4]) -> [u8; 4] {
+    [
+        if counts[0u64] > MAX_PRINTING_DYE_COUNT { MAX_PRINTING_DYE_COUNT } else { counts[0u64] },
+        if counts[1u64] > MAX_PRINTING_DYE_COUNT { MAX_PRINTING_DYE_COUNT } else { counts[1u64] },
+        if counts[2u64] > MAX_PRINTING_DYE_COUNT { MAX_PRINTING_DYE_COUNT } else { counts[2u64] },
+        if counts[3u64] > MAX_PRINTING_DYE_COUNT { MAX_PRINTING_DYE_COUNT } else { counts[3u64] },
+    ]
+}
+
+/// Parses a non-empty CSV or bracketed list of printing dyes (`cyan`, `magenta`, `yellow`, `black`).
+///
+/// Repeated entries increase that dye's required count, clamped to `64` per color.
+/// Returns `.None` on empty lists or any invalid/malformed entry (matching upstream `defineList`).
+pub fn parse_dye_list(s: str) -> Option<[u8; 4]> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let inner: str = if t.starts_with("[") || t.ends_with("]") {
+        if !t.starts_with("[") || !t.ends_with("]") || t.len() < 2u64 { return .None }
+        t[1u64..(t.len() - 1u64)].clone().trim()
+    } else {
+        t
+    }
+    if inner.is_empty() { return .None }
+    let parts: Vec<str> = inner.split(",")
+    let counts: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let raw: str = parts[i].trim()
+        let tok: str = if raw.len() >= 2u64
+            && ((raw.starts_with("\"") && raw.ends_with("\"")) || (raw.starts_with("'") && raw.ends_with("'")))
+        {
+            raw[1u64..(raw.len() - 1u64)].clone()
+        } else {
+            raw
+        }
+        let idx: u64 = if tok == "cyan" { 0u64 }
+            else if tok == "magenta" { 1u64 }
+            else if tok == "yellow" { 2u64 }
+            else if tok == "black" { 3u64 }
+            else { return .None }
+        if counts[idx] < MAX_PRINTING_DYE_COUNT {
+            counts[idx] += 1u8
+        }
+        i += 1u64
+    }
+    .Some(counts)
+}
+
+/// Formats `[cyan, magenta, yellow, black]` dye counts as a canonical comma-separated list.
+pub fn format_dye_list(counts: [u8; 4]) -> str {
+    let clamped: [u8; 4] = clamp_dye_counts(counts)
+    let names: [str; 4] = ["cyan", "magenta", "yellow", "black"]
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let k: u8 = 0u8
+        while k < clamped[i] {
+            if !out.is_empty() { out.push(",") }
+            out.push(names[i])
+            k += 1u8
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn cfg_dye_list(key: str, def: [u8; 4]) -> [u8; 4] needs { marrow.Save } {
+    let v: str = marrow.Save.cfg_get(key, format_dye_list(def))
+    parse_dye_list(v) ?? def
+}
+
 /// Loads and validates `ExposureConfig` from `marrow.Save`.
 pub fn config_load() -> ExposureConfig needs { marrow.Save } {
     let c: ExposureConfig = ExposureConfig.default()
@@ -277,6 +368,11 @@ pub fn config_load() -> ExposureConfig needs { marrow.Save } {
     c.projecting_enabled = cfg_bool("exposure.server.projecting_enabled", c.projecting_enabled)
     c.projecting_timeout_ticks = cfg_u32("exposure.server.projecting_timeout_ticks", c.projecting_timeout_ticks, 1u32, 200u32)
     c.lightroom_light_requirement = cfg_u32("exposure.server.lightroom_light_requirement", c.lightroom_light_requirement.to_u32(), 0u32, 15u32).to_u8()
+    c.dyes_black_and_white = cfg_dye_list("exposure.server.dyes_black_and_white", c.dyes_black_and_white)
+    c.dyes_color = cfg_dye_list("exposure.server.dyes_color", c.dyes_color)
+    c.dyes_chromatic_red = cfg_dye_list("exposure.server.dyes_chromatic_red", c.dyes_chromatic_red)
+    c.dyes_chromatic_green = cfg_dye_list("exposure.server.dyes_chromatic_green", c.dyes_chromatic_green)
+    c.dyes_chromatic_blue = cfg_dye_list("exposure.server.dyes_chromatic_blue", c.dyes_chromatic_blue)
     c.print_time_bw = cfg_u32("exposure.server.print_time_bw", c.print_time_bw, 1u32, 72000u32)
     c.print_time_color = cfg_u32("exposure.server.print_time_color", c.print_time_color, 1u32, 72000u32)
     c.print_time_chromatic = cfg_u32("exposure.server.print_time_chromatic", c.print_time_chromatic, 1u32, 72000u32)
@@ -346,6 +442,11 @@ pub fn config_save(c: ExposureConfig) needs { marrow.Save } {
     set_b("exposure.server.projecting_enabled", c.projecting_enabled)
     marrow.Save.cfg_set("exposure.server.projecting_timeout_ticks", "${c.projecting_timeout_ticks}")
     marrow.Save.cfg_set("exposure.server.lightroom_light_requirement", "${c.lightroom_light_requirement}")
+    marrow.Save.cfg_set("exposure.server.dyes_black_and_white", format_dye_list(c.dyes_black_and_white))
+    marrow.Save.cfg_set("exposure.server.dyes_color", format_dye_list(c.dyes_color))
+    marrow.Save.cfg_set("exposure.server.dyes_chromatic_red", format_dye_list(c.dyes_chromatic_red))
+    marrow.Save.cfg_set("exposure.server.dyes_chromatic_green", format_dye_list(c.dyes_chromatic_green))
+    marrow.Save.cfg_set("exposure.server.dyes_chromatic_blue", format_dye_list(c.dyes_chromatic_blue))
     marrow.Save.cfg_set("exposure.server.print_time_bw", "${c.print_time_bw}")
     marrow.Save.cfg_set("exposure.server.print_time_color", "${c.print_time_color}")
     marrow.Save.cfg_set("exposure.server.print_time_chromatic", "${c.print_time_chromatic}")
