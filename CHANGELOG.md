@@ -2,6 +2,16 @@
 
 All notable changes to this unofficial Marrow port of Exposure are documented here.
 
+## 2026-12-31 v0.0.2
+
+### Lightroom
+
+#### Improvements
+
+- The dyes that each kind of print needs can be set in the config, as upstream: black and white, color, and chromatic red, green and blue. The defaults are unchanged. ([#9](https://github.com/MarrowMC/exposure/pull/9))
+
+**Full Changelog**: https://github.com/MarrowMC/exposure/compare/v0.0.1...v0.0.2
+
 ## 2026-12-26 v0.0.1
 
 ### Highlights

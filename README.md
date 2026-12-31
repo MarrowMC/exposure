@@ -8,7 +8,7 @@ This project is **not** made by, endorsed by, or affiliated with mortuusars or u
 
 ## Status
 
-Released as **`v0.0.1`** (pre-release) for standalone Minecraft `26.4.1` (`sdk: "^0.3.9"`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `MarrowMC/marrow#858`). All Exposure gameplay systems are implemented and verified live with 100% standalone parity (excluding intentionally omitted external URL fetching and third-party loader integrations).
+Released as **`v0.0.2`** (pre-release) for standalone Minecraft `26.4.1` (`sdk: "^0.3.9"`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `MarrowMC/marrow#858`). All Exposure gameplay systems are implemented and verified live with 100% standalone parity (excluding intentionally omitted external URL fetching and third-party loader integrations).
 
 See [`PARITY.md`](PARITY.md) for the full item-by-item parity matrix.
 
