@@ -4,7 +4,7 @@
 - **Target:** Standalone Marrow (`sdk: "^0.3.9"`, `blood 0.0.25`), unmodified vanilla Minecraft `26.4.1`
 - **Verified snapshot:** `snap-e2623128` (`marrow 0.3.9`, `SDK_SCHEMA_HASH = 0xEBFE82A142B3FF4C`, includes `MarrowMC/marrow#858` and `#861`)
 - **Implementation:** **100% complete** (all core gaps `GAP-EXP-00..09` resolved and verified live; `0` blocked, `0` remaining)
-- **Release status:** **`SHIPPED`** (`v0.0.1`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `#858` anvil rename fix)
+- **Release status:** **`SHIPPED`** (`v0.0.2`, requires Marrow `v0.3.10+` / post-`v0.3.9` `e2623128+` for `#858` anvil rename fix)
 
 Status tags:
 - `done` - Implemented in Blood/assets and verified live on Minecraft `26.4.1`.
